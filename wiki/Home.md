@@ -29,8 +29,10 @@ Agentic SEO Skill is an LLM-first SEO audit toolkit for agent IDEs and AI coding
 ### 1. Install for Codex
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/main/install.sh
-bash install.sh --online --ref v3.0.0 --target codex --force
+REF=REVIEWED_COMMIT  # replace with a reviewed full commit SHA
+curl --fail --location --remote-name "https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/${REF}/install.sh"
+less install.sh
+bash install.sh --online --ref v3.0.1 --target codex --force
 ```
 
 ### 2. Run a full audit prompt

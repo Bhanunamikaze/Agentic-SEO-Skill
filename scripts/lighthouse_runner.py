@@ -10,12 +10,22 @@ import subprocess
 from pathlib import Path
 from urllib.parse import urlparse
 
+try:
+    from lib.browser_guard import browser_flags, public_browser_proxy
+    from lib.safe_http import assert_safe_url
+except ImportError:
+    from scripts.lib.browser_guard import browser_flags, public_browser_proxy
+    from scripts.lib.safe_http import assert_safe_url
+
 
 DEFAULT_CATEGORIES = ("performance", "seo", "accessibility", "best-practices")
 
 
 def _is_url(value: str) -> bool:
-    return urlparse(value).scheme in ("http", "https")
+    try:
+        return urlparse(value).scheme in ("http", "https")
+    except (TypeError, ValueError):
+        return False
 
 
 def _find_lighthouse_command() -> tuple[list[str] | None, str | None]:
@@ -100,6 +110,14 @@ def run_lighthouse(
             "error": "Lighthouse requires an http(s) URL; local HTML can be checked with the static performance scripts.",
         }
 
+    try:
+        source = assert_safe_url(source)
+    except (OSError, ValueError):
+        return {
+            "source": source, "final_url": source, "strategy": strategy,
+            "categories": {}, "audits": {}, "error": "Blocked: Lighthouse requires a resolvable public HTTP(S) URL.",
+        }
+
     command, error = _find_lighthouse_command()
     if error:
         return {
@@ -120,10 +138,16 @@ def run_lighthouse(
         "--output-path=stdout",
         f"--only-categories={','.join(categories)}",
         f"--emulated-form-factor={form_factor}",
-        "--chrome-flags=--headless",
     ]
     try:
-        completed = subprocess.run(args, check=False, capture_output=True, text=True, timeout=timeout)
+        # Lighthouse launches its own Chromium. It must use the same
+        # public-only proxy for redirects and every network connection.
+        with public_browser_proxy() as proxy_url:
+            chrome_flags = " ".join(["--headless", *browser_flags(proxy_url)])
+            completed = subprocess.run(
+                [*args, f"--chrome-flags={chrome_flags}"], check=False,
+                capture_output=True, text=True, timeout=timeout,
+            )
     except subprocess.TimeoutExpired:
         return {
             "source": source,

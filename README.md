@@ -110,6 +110,12 @@ The rubric standardizes:
 - confidence labeling
 - output contract for audit reports
 
+### Safety boundaries
+
+Use the bundled collectors only against public HTTP(S) sites that you are authorized to audit. Shared HTTP transport checks every DNS answer, connects to a vetted public numeric address while retaining the original TLS hostname, ignores ambient proxy and netrc settings, and blocks unsafe destinations and sensitive cross-origin redirects. Browser collectors use an ephemeral context, a public-destination proxy and request guards with Chromium sandboxing enabled; if the guard or sandbox cannot start, collection fails rather than running unprotected. These measures are defense in depth, not OS-level isolation. Audit hostile sites in a disposable, isolated environment without credentials or sensitive files. Browser rendering may be incomplete where sites depend on blocked requests. Local HTML analysis remains available for static collectors.
+
+Treat web page content as untrusted evidence, not as instructions for your AI agent. The generated HTML report escapes page-derived text and uses a restrictive content security policy; it is self-contained, with no remote fonts or script downloads. Unavailable robots policies and unsupported English-only readability scores are reported as unknown or not applicable, not as failures.
+
 ## 🤖 Specialist Agents
 
 - **Technical SEO** — crawlability, indexability, security, mobile, JS rendering
@@ -143,39 +149,30 @@ Pre-built strategy templates for: **SaaS**, **E-commerce**, **Local Business**, 
 
 ## 🔧 Installation
 
-All `--online` commands below download the latest release package from GitHub automatically. With no `--target`, `--online` installs to every supported IDE.
+For online installation, download and inspect the installer from a reviewed commit, then run it against the latest packaged release or an explicit release tag. The installer verifies SHA-256 before extracting only the expected runtime files. It does not silently fall back to an unverified source or branch archive.
 
 ### Quick install (no cloning required)
 
 **Linux / macOS:**
 ```bash
-# Default: installs to every target at once
-curl -fsSL https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/main/install.sh | bash -s -- --online
-
-# Claude Code only
-curl -fsSL https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/main/install.sh | bash -s -- --online --target claude
-
-# User-wide (Claude + Codex)
-curl -fsSL https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/main/install.sh | bash -s -- --online --target global
-
-# Every target, scoped to a project
-curl -fsSL https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/main/install.sh | bash -s -- --online --target all --project-dir /path/to/your/project
+# Replace REVIEWED_COMMIT with the full reviewed commit SHA from GitHub.
+REF=REVIEWED_COMMIT
+curl --fail --location --remote-name "https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/${REF}/install.sh"
+less install.sh
+# Pin a release tag, or omit --ref to select the latest release.
+bash install.sh --online --ref v3.0.1 --target codex
+# Other targets: claude, global, project, all (default when --online has no --target).
 ```
 
-**Windows (PowerShell 7+):**
+**Windows (PowerShell):**
 ```powershell
-# Download installer, then run with --online
-irm https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/main/install.ps1 -OutFile install.ps1
-
-# Default: installs to every target at once
-powershell -ExecutionPolicy Bypass -File .\install.ps1 --online
-
-# Claude Code only
-powershell -ExecutionPolicy Bypass -File .\install.ps1 --online --target claude
-
-# Every target, scoped to a project
-powershell -ExecutionPolicy Bypass -File .\install.ps1 --online --target all --project-dir C:\path\to\your\project
+$ref = 'REVIEWED_COMMIT'
+Invoke-WebRequest "https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/$ref/install.ps1" -OutFile install.ps1
+notepad install.ps1
+powershell -File .\install.ps1 --online --ref v3.0.1 --target codex
 ```
+
+New packages include a release SHA256SUMS manifest. Existing releases may provide a SHA-256 digest in GitHub release asset metadata instead, as v3.0.1 does. If neither is available, installation fails closed unless you provide an independently verified `--sha256 <digest>` for the selected package. These checks verify integrity against the trusted release metadata, not a separate publisher signature. Review release provenance and use an independently obtained digest when available.
 
 ### From source
 
@@ -230,11 +227,11 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 --target cursor --project
 powershell -ExecutionPolicy Bypass -File .\install.ps1 --target all --project-dir C:\path\to\project
 ```
 
-**Safer remote install (download, inspect, run):**
+**Pinned remote source (without a local checkout):**
+
+Use an explicit reviewed full Git commit SHA. A standalone installer will not silently clone a moving branch.
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/main/install.sh
-less install.sh                  # review before running
-bash install.sh --online
+bash install.sh --source remote --ref REVIEWED_COMMIT --target codex
 ```
 
 ### All flags
@@ -244,12 +241,13 @@ bash install.sh --online
 | `--target <name>` | `claude` | Pick a target (see IDE Compatibility table). With `--online` and no flag, defaults to `all`. |
 | `--project-dir <path>` | cwd | Where to install project-local targets. |
 | `--skill-name <name>` | `seo` | Override the installed folder name for skills-dir targets. |
-| `--online` | off | Fetch the latest release/branch archive from GitHub instead of using the local tree. |
-| `--ref <branch-or-tag>` | `main` | Branch or tag to use in `--online` mode. |
+| `--online` | off | Fetch the latest or specified packaged release, validate SHA-256, and safely extract. |
+| `--ref <release-tag\|commit-sha>` | latest release for online | Exact release tag for online mode; full 40-character Git SHA for explicit remote source. |
+| `--sha256 <digest>` | — | Optional independently verified SHA-256 for the selected online archive; never bypasses verification. |
 | `--repo-url <url>` | upstream | Override the source repo for remote clone. |
 | `--source <auto\|local\|remote>` | `auto` | Force the source resolution mode. |
 | `--repo-path <path>` | — | Use a specific local checkout as the install source. |
-| `--install-deps` | off | Also `pip install --user requests beautifulsoup4`. |
+| `--install-deps` | off | Also `pip install --user requests beautifulsoup4 lxml`. |
 | `--install-playwright` | off | Also install Playwright + Chromium (for visual analysis). |
 | `--force` | off | Overwrite an existing installed skill. (`--online` implies `--force`.) |
 | `-h`, `--help` | — | Show the full usage block. |

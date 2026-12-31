@@ -35,8 +35,10 @@ except ImportError:
 
 try:
     from lib.safe_http import safe_get
+    from lib.text_analysis import english_metrics_available, html_language, segmented_word_count_reliable, sentence_tokens, unicode_words
 except ImportError:
     from scripts.lib.safe_http import safe_get
+    from scripts.lib.text_analysis import english_metrics_available, html_language, segmented_word_count_reliable, sentence_tokens, unicode_words
 
 
 # ---------------------------------------------------------------------------
@@ -200,8 +202,18 @@ def extract_content(soup: BeautifulSoup, cms: str, url: str = "") -> dict:
     # ── Headings ──────────────────────────────────────────────────────────
     search_scope = body_container if body_container else soup
 
-    h1_tags = search_scope.find_all("h1")
-    result["h1"] = [h.get_text(strip=True) for h in h1_tags if h.get_text(strip=True)]
+    # H1 is a page-level signal. Elementor/WordPress often renders the title
+    # in a page-header widget outside the article's body. Prefer relevant
+    # headings in the article, then look outside it (excluding secondary UI).
+    h1_tags = [h for h in search_scope.find_all("h1")
+               if h.get_text(" ", strip=True) and not _in_secondary_area(h, soup)]
+    result["h1_scope"] = "article" if body_container else "page"
+    if not h1_tags and body_container:
+        h1_tags = [h for h in soup.find_all("h1")
+                   if h.get_text(" ", strip=True) and not _in_secondary_area(h, soup)]
+        result["h1_scope"] = "page_fallback"
+    result["h1"] = [h.get_text(" ", strip=True) for h in h1_tags]
+    result["language"] = html_language(soup)
 
     h2_tags = search_scope.find_all("h2")
     result["h2s"] = [h.get_text(strip=True) for h in h2_tags if h.get_text(strip=True)]
@@ -213,7 +225,7 @@ def extract_content(soup: BeautifulSoup, cms: str, url: str = "") -> dict:
     para_scope = body_container if body_container else soup
     for p in para_scope.find_all("p"):
         text = p.get_text(" ", strip=True)
-        if len(text.split()) > 8:  # skip tiny fragments
+        if unicode_words(text) and not _in_secondary_area(p, soup):
             result["paragraphs"].append(text)
 
     # ── Images ────────────────────────────────────────────────────────────
@@ -520,31 +532,31 @@ def _count_syllables(word: str) -> int:
     return max(1, count)
 
 
-def compute_readability(text: str) -> dict:
-    """
-    Compute Flesch Reading Ease and Flesch-Kincaid Grade Level.
-
-    Flesch Reading Ease: 206.835 - 1.015*(words/sentences) - 84.6*(syllables/words)
-    FK Grade Level:       0.39*(words/sentences) + 11.8*(syllables/words) - 15.59
-    """
-    if not text.strip():
-        return {"flesch_reading_ease": None, "fkgl": None, "grade_label": "N/A"}
-
-    sentences = re.split(r"[.!?]+", text)
-    sentences = [s.strip() for s in sentences if s.strip()]
-    sentence_count = max(1, len(sentences))
-
-    words = re.findall(r"\b[a-zA-Z'-]+\b", text)
-    word_count = max(1, len(words))
+def compute_readability(text: str, language: str | None = None) -> dict:
+    """Unicode token counts and English-only Flesch/FK metrics, when applicable."""
+    words = unicode_words(text)
+    sentences = sentence_tokens(text)
+    word_count = len(words)
+    sentence_count = len(sentences)
+    avg_sentence_len = word_count / sentence_count if sentence_count else 0
+    result = {
+        "language": language,
+        "word_count": word_count,
+        "word_count_reliable": segmented_word_count_reliable(text),
+        "sentence_count": sentence_count,
+        "avg_sentence_length": round(avg_sentence_len, 1),
+        "avg_syllables_per_word": None,
+        "flesch_reading_ease": None,
+        "fkgl": None,
+        "grade_label": "N/A (English-only metric)" if word_count else "N/A (no readable words)",
+    }
+    if not english_metrics_available(words, language):
+        return result
 
     syllable_count = sum(_count_syllables(w) for w in words)
-
-    avg_sentence_len = word_count / sentence_count
     avg_syllables_per_word = syllable_count / word_count
-
     fre = 206.835 - 1.015 * avg_sentence_len - 84.6 * avg_syllables_per_word
     fkgl = 0.39 * avg_sentence_len + 11.8 * avg_syllables_per_word - 15.59
-
     fre = round(max(0, min(100, fre)), 1)
     fkgl = round(max(0, fkgl), 1)
 
@@ -554,16 +566,13 @@ def compute_readability(text: str) -> dict:
         grade_label = "Medium (suitable for high school / college)"
     else:
         grade_label = "Difficult (technical / specialist audience)"
-
-    return {
+    result.update({
         "flesch_reading_ease": fre,
         "fkgl": fkgl,
         "grade_label": grade_label,
-        "word_count": word_count,
-        "sentence_count": sentence_count,
-        "avg_sentence_length": round(avg_sentence_len, 1),
         "avg_syllables_per_word": round(avg_syllables_per_word, 2),
-    }
+    })
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -576,7 +585,7 @@ def extract_keywords_frequency(text: str, top_n: int = 12) -> list:
     Uses frequency counting (not TF-IDF — no corpus reference available).
     Favors multi-word phrases over single terms.
     """
-    words = re.findall(r"\b[a-z]{3,}\b", text.lower())
+    words = [word.casefold() for word in unicode_words(text) if len(word) >= 3]
     filtered = [w for w in words if w not in STOP_WORDS]
 
     unigrams = Counter(filtered)
@@ -673,8 +682,10 @@ def detect_seo_issues(content: dict, structured_data: list, readability: dict) -
         issues.append({"severity": "Warning", "area": "H1", "finding": f"Multiple H1 tags found ({len(h1s)}).", "fix": "Use exactly one H1 per page."})
 
     # Word count (blog post minimum = 1,500)
-    if word_count < 300:
-        issues.append({"severity": "Critical", "area": "Content", "finding": f"Very thin content ({word_count} words).", "fix": "Expand content to at least 1,500 words for blog posts."})
+    if not readability.get("word_count_reliable", True):
+        issues.append({"severity": "Info", "area": "Content", "finding": "Word segmentation is unavailable for this text; token count is approximate.", "fix": "Assess content depth for its language and search intent."})
+    elif word_count < 300:
+        issues.append({"severity": "Critical", "area": "Content", "finding": f"Very thin content ({word_count} words).", "fix": "Expand content with substantive, intent-matched information."})
     elif word_count < 1000:
         issues.append({"severity": "Warning", "area": "Content", "finding": f"Content may be thin for a blog post ({word_count} words).", "fix": "Aim for 1,500+ words of substantive, unique content."})
 
@@ -755,7 +766,7 @@ def main():
     full_text = " ".join(all_text_parts)
 
     # ── Readability ────────────────────────────────────────────────────────
-    readability = compute_readability(full_text)
+    readability = compute_readability(full_text, content["language"])
 
     # ── Keyword research ───────────────────────────────────────────────────
     extracted_kws = extract_keywords_frequency(full_text)
@@ -785,6 +796,8 @@ def main():
         "author": content["author"],
         "publish_date": content["publish_date"],
         "author_source": content["author_source"],
+        "h1_scope": content["h1_scope"],
+        "language": content["language"],
         "publish_date_source": content["publish_date_source"],
         "visible_author": content["visible_author"],
         "visible_publish_date": content["visible_publish_date"],
@@ -829,8 +842,8 @@ def main():
     fre = readability.get('flesch_reading_ease')
     fkgl = readability.get('fkgl')
     print(f"\nReadability")
-    print(f"  Flesch Reading Ease : {fre}  ({readability.get('grade_label', '')})")
-    print(f"  FK Grade Level      : {fkgl}")
+    print(f"  Flesch Reading Ease : {fre if fre is not None else 'N/A'}  ({readability.get('grade_label', '')})")
+    print(f"  FK Grade Level      : {fkgl if fkgl is not None else 'N/A'}")
 
     print(f"\nStructured Data ({len(structured_data)} block(s))")
     for sd in structured_data:

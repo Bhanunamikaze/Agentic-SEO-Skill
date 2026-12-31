@@ -30,6 +30,12 @@ jobs:
       - name: Run tests
         run: python -m pytest -q
 
+      - name: Validate release package without publishing
+        run: |
+          python release_tools/build_package.py --root . --output "$RUNNER_TEMP/seo-package-dry-run" --repository "$GITHUB_REPOSITORY" --tag v0.0.0-dry-run
+          cd "$RUNNER_TEMP/seo-package-dry-run"
+          sha256sum -c SHA256SUMS
+
       - name: Compile Python scripts
         run: python -m compileall scripts
 
@@ -38,3 +44,19 @@ jobs:
 
       - name: Check reference freshness markers
         run: python scripts/reference_freshness.py resources/references --max-age-days 90
+
+  windows-installer:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Install test dependencies
+        run: python -m pip install -r requirements.txt pytest
+      - name: Verify package and run local Windows installer smoke test
+        run: python -m pytest -q tests/test_release_install_safety.py

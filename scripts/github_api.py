@@ -186,7 +186,20 @@ def _headers(token: str = "", accept: str = "", content_type: str = "application
 
 
 def _build_url(path: str, params: dict = None) -> str:
-    url = path if path.startswith("http") else f"{API_BASE}{path}"
+    if not isinstance(path, str) or not path or any(ch.isspace() or ord(ch) < 32 or ch == "\\" for ch in path):
+        raise GitHubAPIError("Malformed GitHub API URL")
+    if path.startswith("//") or (not path.startswith("/") and not path.startswith("https://")):
+        raise GitHubAPIError("GitHub requests must use https://api.github.com")
+    url = path if path.startswith("https://") else f"{API_BASE}{path}"
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if (parsed.scheme != "https" or parsed.hostname != "api.github.com"
+                or parsed.port not in (None, 443)
+                or parsed.username is not None or parsed.password is not None
+                or parsed.netloc not in ("api.github.com", "api.github.com:443")):
+            raise GitHubAPIError("GitHub requests must use https://api.github.com")
+    except (ValueError, UnicodeError) as exc:
+        raise GitHubAPIError("Malformed GitHub API URL") from exc
     if params:
         query = urllib.parse.urlencode(params, doseq=True)
         sep = "&" if "?" in url else "?"
@@ -305,24 +318,22 @@ def gh_api_json(
     Call GitHub API through `gh api`.
     Returns response payload dictionary.
     """
+    # Use the same authority check before falling back to the separately
+    # installed CLI. Explicitly select the public GitHub host, not GH_HOST.
+    normalized = _build_url(path, params=params)
+    parsed = urllib.parse.urlsplit(normalized)
     if not gh_available():
         raise GitHubAPIError("GitHub CLI (`gh`) is not available.")
+    endpoint = parsed.path.lstrip("/")
+    if parsed.query:
+        endpoint += "?" + parsed.query
 
-    endpoint = path
-    if endpoint.startswith(API_BASE):
-        endpoint = endpoint.replace(API_BASE, "", 1)
-    endpoint = endpoint.lstrip("/")
-
-    if params:
-        query = urllib.parse.urlencode(params, doseq=True)
-        sep = "&" if "?" in endpoint else "?"
-        endpoint = f"{endpoint}{sep}{query}"
-
-    cmd = ["gh", "api", endpoint, "--method", method.upper()]
+    cmd = ["gh", "api", "--hostname", "github.com", "--method", method.upper()]
     input_data = None
     if body is not None:
         cmd += ["--input", "-"]
         input_data = json.dumps(body)
+    cmd += ["--", endpoint]
 
     try:
         result = subprocess.run(

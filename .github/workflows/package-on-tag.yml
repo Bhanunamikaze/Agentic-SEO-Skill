@@ -9,10 +9,12 @@ permissions:
   contents: read
 
 jobs:
-  validate:
+  validate-and-build:
     runs-on: ubuntu-latest
+    outputs:
+      package_name: ${{ steps.metadata.outputs.package_name }}
     steps:
-      - name: Checkout tagged commit
+      - name: Checkout exact tagged commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -30,74 +32,53 @@ jobs:
           python -m compileall scripts
           python scripts/validate_skill_inventory.py
           python scripts/reference_freshness.py resources/references --max-age-days 90
+      - name: Build and independently inspect both install archives
+        id: metadata
+        run: |
+          python release_tools/build_package.py --root . --output dist --repository "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME"
+          printf 'package_name=%s-%s\n' "${GITHUB_REPOSITORY##*/}" "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+      - name: Upload verified artifacts and checksums
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verified-release-packages
+          path: |
+            dist/${{ steps.metadata.outputs.package_name }}.zip
+            dist/${{ steps.metadata.outputs.package_name }}.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
 
-  package:
-    needs: validate
+  publish:
+    needs: validate-and-build
     runs-on: ubuntu-latest
     permissions:
       contents: write
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The publisher never checks out or executes repository scripts, and only
+      # receives the build artifact from this workflow's read-only build job.
+      - name: Download verified build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          persist-credentials: false
-
-      - name: Prepare metadata
+          name: verified-release-packages
+          path: dist
+      - name: Verify publication inputs
+        env:
+          PKG_NAME: ${{ needs.validate-and-build.outputs.package_name }}
         run: |
-          REPO_NAME="${GITHUB_REPOSITORY##*/}"
-          TAG="${GITHUB_REF_NAME}"
-          PKG_NAME="${REPO_NAME}-${TAG}"
-          echo "REPO_NAME=${REPO_NAME}" >> "${GITHUB_ENV}"
-          echo "TAG=${TAG}" >> "${GITHUB_ENV}"
-          echo "PKG_NAME=${PKG_NAME}" >> "${GITHUB_ENV}"
-
-      - name: Build package
-        run: |
-          # Stage the payload OUTSIDE the repo so the archive doesn't
-          # self-include the `dist/` directory we create below.
-          STAGE="${RUNNER_TEMP}/${PKG_NAME}"
-          mkdir -p "${STAGE}"
-
-          # Skill runtime allowlist. Repository assets such as tests/, docs/,
-          # CI, README, governance files, and packaging metadata are not needed
-          # inside installed skill bundles.
-          for path in SKILL.md scripts resources; do
-            rsync -a \
-              --exclude='__pycache__/' \
-              --exclude='*.pyc' \
-              --exclude='seo-report-*.html' \
-              --exclude='tmp/' \
-              "${path}" "${STAGE}/"
-          done
-
-          # Reject symlinks and special files in the runtime bundle.
-          if find "${STAGE}" ! -type d ! -type f -print -quit | grep -q .; then
-            echo "Unsupported file type in release payload" >&2
-            exit 1
-          fi
-          find "${STAGE}" -type f -printf '%P\n' | sort
-
-          mkdir -p dist
-          # Archive contents are flat (no top-level dir wrapper); installers
-          # auto-detect either layout.
-          (cd "${STAGE}" && zip -r "${GITHUB_WORKSPACE}/dist/${PKG_NAME}.zip" .)
-          (cd "${STAGE}" && tar -czf "${GITHUB_WORKSPACE}/dist/${PKG_NAME}.tar.gz" .)
-          ls -la dist/
-
-      - name: Upload workflow artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ${{ env.PKG_NAME }}
-          path: |
-            dist/${{ env.PKG_NAME }}.zip
-            dist/${{ env.PKG_NAME }}.tar.gz
-
-      - name: Publish release asset
+          [[ "$PKG_NAME" =~ ^[A-Za-z0-9_.-]+-v[A-Za-z0-9_.-]+$ ]]
+          cd dist
+          [[ "$(find . -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 3 ]]
+          [[ "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 3 ]]
+          [[ -f "$PKG_NAME.zip" && -f "$PKG_NAME.tar.gz" && -f SHA256SUMS ]]
+          # Generate the exact expected two-entry manifest before comparing:
+          # no arbitrary paths from a malformed checksum file are opened.
+          diff -u SHA256SUMS <(sha256sum "$PKG_NAME.tar.gz" "$PKG_NAME.zip")
+      - name: Publish verified release assets
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          name: ${{ env.REPO_NAME }} ${{ env.TAG }}
+          name: ${{ needs.validate-and-build.outputs.package_name }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
-            dist/${{ env.PKG_NAME }}.zip
-            dist/${{ env.PKG_NAME }}.tar.gz
+            dist/${{ needs.validate-and-build.outputs.package_name }}.zip
+            dist/${{ needs.validate-and-build.outputs.package_name }}.tar.gz
+            dist/SHA256SUMS

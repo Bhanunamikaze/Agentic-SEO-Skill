@@ -44,7 +44,7 @@ def evaluate(urls: list[str], site: str | None = None, timeout: int = 15) -> dic
             html = parse_html(fetched["text"], fetched.get("url") or url)
         blockers = []
         if not allowed:
-            blockers.append("robots.txt disallow")
+            blockers.append("robots.txt unreachable" if robots.get("access") == "unreachable" else "robots.txt disallow")
         if fetched.get("status") != 200:
             blockers.append(f"HTTP {fetched.get('status')}")
         if html.get("meta_robots") and "noindex" in html["meta_robots"].lower():
@@ -64,11 +64,11 @@ def evaluate(urls: list[str], site: str | None = None, timeout: int = 15) -> dic
             "canonical": html.get("canonical"),
             "in_sitemap": url in sitemap_urls,
             "redirects": fetched.get("redirect_chain", []),
-            "verdict": "indexable" if not blockers else "not_indexable",
+            "verdict": "unknown" if blockers == ["robots.txt unreachable"] else "indexable" if not blockers else "not_indexable",
             "blockers": blockers,
             "error": fetched.get("error"),
         })
-    return {"site": normalize_url(base) if base else None, "count": len(rows), "rows": rows}
+    return {"site": normalize_url(base) if base else None, "robots_access": robots.get("access"), "count": len(rows), "rows": rows}
 
 
 def main() -> None:

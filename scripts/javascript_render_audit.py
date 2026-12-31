@@ -7,6 +7,8 @@ import argparse
 import json
 
 from seo_common import fetch_url, load_html, parse_html
+from lib.browser_guard import guarded_browser, guarded_context, successful_http_fetch
+from lib.safe_http import assert_safe_url
 
 
 def summarize(html: str, url: str) -> dict:
@@ -28,12 +30,11 @@ def render_with_playwright(url: str, timeout_ms: int) -> tuple[str | None, str |
     except ImportError:
         return None, "playwright not installed"
     try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page()
+        url = assert_safe_url(url)
+        with sync_playwright() as p, guarded_browser(p) as browser:
+            page = guarded_context(browser).new_page()
             page.goto(url, wait_until="networkidle", timeout=timeout_ms)
             html = page.content()
-            browser.close()
             return html, None
     except Exception as exc:  # noqa: BLE001 - CLI should report environment/browser errors
         return None, str(exc)
@@ -44,8 +45,10 @@ def audit(source: str, timeout: int = 15, render_timeout: int = 30000) -> dict:
     raw = summarize(raw_html, final_url or source)
     rendered_html = None
     render_error = None
-    if final_url.startswith("http"):
+    if final_url.startswith("http") and successful_http_fetch(fetched):
         rendered_html, render_error = render_with_playwright(final_url, render_timeout)
+    elif final_url.startswith("http"):
+        render_error = "rendering skipped after failed or blocked raw HTTP fetch"
     else:
         render_error = "rendering requires an http(s) URL"
     rendered = summarize(rendered_html, final_url) if rendered_html else None

@@ -22,7 +22,7 @@ def test_paths(site: str, paths: list[str], agents: list[str], timeout: int = 15
             allowed, rule = robots_allowed(robots.get("parsed"), url, agent)
             decisions[agent] = {"allowed": allowed, "rule": rule}
         rows.append({"url": url, "decisions": decisions})
-    return {"site": normalize_url(site), "robots_url": robots["url"], "robots_status": robots["fetch"].get("status"), "rows": rows}
+    return {"site": normalize_url(site), "robots_url": robots["url"], "robots_status": robots["fetch"].get("status"), "robots_access": robots.get("access"), "rows": rows}
 
 
 def main() -> None:

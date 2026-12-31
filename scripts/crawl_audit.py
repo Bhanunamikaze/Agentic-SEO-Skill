@@ -46,7 +46,7 @@ def crawl(site: str, max_pages: int = 50, depth: int = 2, timeout: int = 15, use
     robots = fetch_robots(start, timeout=timeout)
     parsed_robots = robots.get("parsed")
     queue = deque([(start, 0, "seed")])
-    if use_sitemap:
+    if use_sitemap and robots.get("access") != "unreachable":
         for seed in sitemap_seeds(start, timeout, max_pages):
             if same_host(start, seed):
                 queue.append((seed, 0, "sitemap"))
@@ -68,7 +68,7 @@ def crawl(site: str, max_pages: int = 50, depth: int = 2, timeout: int = 15, use
         allowed, robots_rule = robots_allowed(parsed_robots, url, "Googlebot")
         if not allowed:
             pages[url] = {"url": url, "source": source, "depth": current_depth, "robots_allowed": False, "robots_rule": robots_rule}
-            issues.append(issue("warning", "URL blocked by robots.txt", url, robots_rule))
+            issues.append(issue("warning", "robots.txt unreachable; crawl skipped" if robots.get("access") == "unreachable" else "URL blocked by robots.txt", url, robots_rule))
             continue
         fetched = fetch_url(url, timeout=timeout, max_bytes=2_000_000)
         page = {
@@ -142,6 +142,7 @@ def crawl(site: str, max_pages: int = 50, depth: int = 2, timeout: int = 15, use
     result = {
         "site": start,
         "robots_url": robots["url"],
+        "robots_access": robots.get("access"),
         "pages_crawled": len(pages),
         "max_depth": depth,
         "pages": pages,

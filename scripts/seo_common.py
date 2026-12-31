@@ -11,7 +11,7 @@ import sys
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from typing import Iterable
-from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, urljoin, urlparse, urlunparse
 
 try:
     import requests
@@ -157,7 +157,11 @@ def read_urls(values: list[str] | None = None, file_path: str | None = None) -> 
 
 
 def load_html(source: str, timeout: int = 15) -> tuple[str, str, dict]:
-    if re.match(r"^https?://", source, re.I) or "." in source and "/" not in source:
+    # A relative file like report.html is ambiguous with a bare hostname;
+    # prefer an existing local file. Explicit HTTP(S) remains unambiguous.
+    explicit_url = bool(re.match(r"^https?://", source, re.I))
+    if explicit_url or (not os.path.isfile(source) and "." in source and "/" not in source
+                        and not source.lower().endswith((".html", ".htm", ".xhtml", ".xml", ".json"))):
         fetched = fetch_url(source, timeout=timeout)
         return fetched.get("text") or "", fetched.get("url") or normalize_url(source), fetched
     with open(source, "r", encoding="utf-8") as fh:
@@ -265,7 +269,7 @@ def parse_robots_txt(content: str) -> dict:
     current: dict | None = None
     sitemaps: list[str] = []
     crawl_delays: dict[str, float] = {}
-    for raw_line in (content or "").splitlines():
+    for raw_line in (content or "").lstrip("\ufeff").splitlines():
         line = raw_line.split("#", 1)[0].strip()
         if not line or ":" not in line:
             continue
@@ -274,9 +278,11 @@ def parse_robots_txt(content: str) -> dict:
         value = value.strip()
         if name == "user-agent":
             if current is None or current.get("rules"):
-                current = {"agents": [], "rules": []}
+                current = {"agents": [], "agent_names": [], "rules": []}
                 groups.append(current)
-            current["agents"].append(value.lower())
+            if value:
+                current["agents"].append(value.lower())
+                current["agent_names"].append(value)
         elif name in ("allow", "disallow") and current is not None:
             current["rules"].append((name, value))
         elif name == "sitemap":
@@ -291,28 +297,80 @@ def parse_robots_txt(content: str) -> dict:
     return {"groups": groups, "sitemaps": sitemaps, "crawl_delays": crawl_delays}
 
 
-def _robots_pattern_to_regex(pattern: str) -> re.Pattern:
-    escaped = re.escape(pattern).replace("\\*", ".*")
-    if escaped.endswith("\\$"):
-        escaped = escaped[:-2] + "$"
-    return re.compile("^" + escaped)
+def _normalize_robots_path(value: str) -> str:
+    """Compare percent encodings of unreserved and non-ASCII path octets."""
+    unreserved = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"
+    def percent(match):
+        char = chr(int(match.group(1), 16))
+        return char if char in unreserved else match.group(0).upper()
+    value = re.sub(r"%([0-9a-fA-F]{2})", percent, value)
+    return quote(value, safe="/:?#[]@!$&'()*+,;=-._~%")
+
+
+def _robots_pattern_matches(pattern: str, path: str) -> bool:
+    """Anchored robots wildcard matching without regex backtracking."""
+    terminal = pattern.endswith("$")
+    if terminal:
+        pattern = pattern[:-1]
+    # A segment after a star may match any later location, but choosing the
+    # earliest match permits every subsequent segment that can match.
+    parts = pattern.split("*")
+    if len(parts) == 1:
+        return path == pattern if terminal else path.startswith(pattern)
+    if not path.startswith(parts[0]):
+        return False
+    pos = len(parts[0])
+    suffix = parts[-1] if terminal else ""
+    end = len(path) - len(suffix)
+    if terminal and (not path.endswith(suffix) or end < pos):
+        return False
+    for part in parts[1:-1] if terminal else parts[1:]:
+        if not part:
+            continue
+        index = path.find(part, pos, end)
+        if index < 0:
+            return False
+        pos = index + len(part)
+    return pos <= end
+
+
+def robots_rules_for_agent(parsed_robots: dict, user_agent: str) -> tuple[list, str]:
+    """Combine all exact product-token groups, falling back to wildcard only."""
+    ua = user_agent.strip().lower()
+    groups = parsed_robots.get("groups", [])
+    explicit = [g for g in groups if ua != "*" and ua in g.get("agents", [])]
+    selected = explicit or [g for g in groups if "*" in g.get("agents", [])]
+    source = "explicit" if explicit else "wildcard" if selected else "none"
+    return list(dict.fromkeys(tuple(rule) for g in selected for rule in g.get("rules", []))), source
 
 
 def robots_allowed(parsed_robots: dict | None, url: str, user_agent: str = "*") -> tuple[bool, str]:
-    if not parsed_robots:
+    if parsed_robots is None:
         return True, "no robots.txt"
-    path = urlparse(normalize_url(url)).path or "/"
-    ua = user_agent.lower()
+    access = parsed_robots.get("access", "parsed")
+    if access == "unreachable":
+        return False, "robots.txt unreachable; assume disallow"
+    if access == "unavailable":
+        return True, "robots.txt unavailable; no readable policy"
+    parsed_url = urlparse(normalize_url(url))
+    path = parsed_url.path or "/"
+    if parsed_url.params:
+        path += ";" + parsed_url.params
+    if parsed_url.query:
+        path += "?" + parsed_url.query
+    if path == "/robots.txt":
+        return True, "robots.txt implicitly allowed"
+    path = _normalize_robots_path(path)
+    rules, _ = robots_rules_for_agent(parsed_robots, user_agent)
     matches: list[tuple[int, str, str]] = []
-    for group in parsed_robots.get("groups", []):
-        agents = group.get("agents", [])
-        if not any(agent == "*" or agent in ua or ua in agent for agent in agents):
+    for directive, pattern in rules:
+        if not pattern:
             continue
-        for directive, pattern in group.get("rules", []):
-            if directive == "disallow" and pattern == "":
-                continue
-            if _robots_pattern_to_regex(pattern).search(path):
-                matches.append((len(pattern), directive, pattern))
+        normalized = _normalize_robots_path(pattern)
+        if _robots_pattern_matches(normalized, path):
+            # Compare normalized octets so percent-encoded unreserved
+            # characters don't receive priority over an equivalent raw rule.
+            matches.append((len(normalized), directive, pattern))
     if not matches:
         return True, "no matching rule"
     matches.sort(key=lambda item: (item[0], item[1] == "allow"), reverse=True)
@@ -322,9 +380,22 @@ def robots_allowed(parsed_robots: dict | None, url: str, user_agent: str = "*") 
 
 def fetch_robots(site_url: str, timeout: int = 15) -> dict:
     robots_url = origin(site_url) + "/robots.txt"
-    fetched = fetch_url(robots_url, timeout=timeout, max_bytes=500_000)
-    parsed = parse_robots_txt(fetched.get("text") or "") if fetched.get("status") == 200 else None
-    return {"url": robots_url, "fetch": fetched, "parsed": parsed}
+    fetched = fetch_url(robots_url, timeout=timeout, max_bytes=512_000)
+    status = fetched.get("status")
+    if status == 200 and not fetched.get("error"):
+        parsed = parse_robots_txt(fetched.get("text") or "")
+        access = "parsed"
+    elif isinstance(status, int) and 400 <= status < 500 and status != 429 and not fetched.get("error"):
+        # RFC 9309 permits access if a policy is unavailable (4xx);
+        # treat 429 as temporarily unreachable rather than increasing load.
+        parsed = parse_robots_txt("")
+        access = "unavailable"
+    else:
+        # A server/network/transport failure is not evidence of permission.
+        parsed = parse_robots_txt("")
+        access = "unreachable"
+    parsed["access"] = access
+    return {"url": robots_url, "fetch": fetched, "parsed": parsed, "access": access}
 
 
 def discover_sitemap_urls(site_url: str, timeout: int = 15) -> list[str]:
