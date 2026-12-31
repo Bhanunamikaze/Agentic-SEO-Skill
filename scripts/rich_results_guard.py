@@ -23,7 +23,6 @@ DEPRECATED_TYPES = {
 }
 
 RESTRICTED_TYPES = {
-    "FAQPage": "eligible mainly for authoritative government and health sites",
     "HowTo": "no longer broadly shown as a Google rich result",
 }
 
@@ -45,6 +44,8 @@ def guard_rich_results(documents: list[Any]) -> dict[str, Any]:
         for type_name in type_names:
             if type_name in DEPRECATED_TYPES:
                 row_issues.append(issue("error", f"{type_name} is deprecated/restricted: {DEPRECATED_TYPES[type_name]}", evidence=row["path"]))
+            if type_name == "FAQPage":
+                row_issues.append(issue("info", "Google discontinued FAQ rich results on 7 May 2026. Valid FAQPage markup may remain.", evidence=row["path"]))
             if type_name in RESTRICTED_TYPES:
                 row_issues.append(issue("warning", f"{type_name} has eligibility limits: {RESTRICTED_TYPES[type_name]}", evidence=row["path"]))
             for prop in sorted(RICH_RESULT_REQUIRED.get(type_name, set())):
@@ -59,6 +60,7 @@ def guard_rich_results(documents: list[Any]) -> dict[str, Any]:
         "summary": {
             "errors": sum(1 for item in issues if item["severity"] == "error"),
             "warnings": sum(1 for item in issues if item["severity"] == "warning"),
+            "info": sum(1 for item in issues if item["severity"] == "info"),
         },
     }
 

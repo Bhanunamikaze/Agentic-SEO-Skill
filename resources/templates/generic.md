@@ -50,7 +50,7 @@ This template applies to businesses that don't fit neatly into SaaS, local servi
 | About | Organization, AboutPage |
 | Contact | ContactPage |
 | Blog | Article, BlogPosting |
-| FAQ | (FAQPage only for gov/health) |
+| FAQ | FAQPage is valid for genuine FAQ content, but Google FAQ rich results were discontinued May 7, 2026 |
 | Product/Service | Product or Service |
 
 ## Content Quality Standards

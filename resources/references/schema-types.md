@@ -1,7 +1,7 @@
-<!-- Updated: 2026-02-07 -->
-# Schema.org Types — Status & Recommendations (February 2026)
+<!-- Updated: 2026-12-31 -->
+# Schema.org Types — Status & Recommendations
 
-**Schema.org Version:** 29.4 (December 8, 2025)
+**Schema.org baseline:** 29.4 (December 8, 2025); this update rechecks FAQ rich-result availability only.
 
 ## Format Preference
 Always use **JSON-LD** (`<script type="application/ld+json">`).
@@ -47,9 +47,9 @@ Google's documentation explicitly recommends JSON-LD over Microdata and RDFa.
 
 | Type | Restriction | Since |
 |------|------------|-------|
-| FAQPage | Government and healthcare authority sites ONLY | August 2023 |
+| FAQPage | No rich result for any site; markup still valid | 7 May 2026 |
 
-> Google severely limited FAQ rich results. Only authoritative sources (government, health organizations) now receive FAQ rich results. Do NOT recommend FAQPage schema for commercial sites.
+> Google removed FAQ rich results for all sites on May 7, 2026. Schema.org FAQPage is still valid markup; don't recommend removal solely because Google no longer displays that feature. Do not promise improved AI visibility.
 
 ---
 

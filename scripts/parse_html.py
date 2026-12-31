@@ -264,7 +264,6 @@ def parse_html(
         "HowTo", "SpecialAnnouncement", "CourseInfo", "EstimatedSalary",
         "LearningVideo", "ClaimReview", "VehicleListing", "PracticeProblems",
     }
-    RESTRICTED_SCHEMA = {"FAQPage"}  # government/healthcare only
 
     for script in soup.find_all("script", type="application/ld+json"):
         try:
@@ -280,21 +279,21 @@ def parse_html(
         for item in items or [{}]:
             schema_type = item.get("@type", "Unknown")
             if isinstance(schema_type, list):
-                schema_types = schema_type
+                schema_types = [t for t in schema_type if isinstance(t, str)]
                 primary_type = next((t for t in schema_type if isinstance(t, str)), "Unknown")
             else:
-                schema_types = [schema_type]
-                primary_type = schema_type
+                schema_types = [schema_type] if isinstance(schema_type, str) else []
+                primary_type = schema_type if schema_types else "Unknown"
 
             status = "active"
             note = ""
 
-            if primary_type in DEPRECATED_SCHEMA:
+            deprecated = DEPRECATED_SCHEMA.intersection(schema_types)
+            if deprecated:
                 status = "deprecated"
-                note = f"{primary_type} was deprecated/removed from rich results. Remove or replace."
-            elif primary_type in RESTRICTED_SCHEMA:
-                status = "restricted"
-                note = f"{primary_type} is restricted to government/healthcare authority sites only."
+                note = f"{', '.join(sorted(deprecated))} was deprecated/removed from Google rich results. Review whether markup is still needed."
+            elif "FAQPage" in schema_types:
+                note = "Google discontinued FAQ rich results on 7 May 2026. Valid FAQPage markup may remain."
 
             result["schema"].append({
                 "@type": primary_type,

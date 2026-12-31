@@ -56,12 +56,15 @@ STOP_WORDS = {
     "than", "then", "there", "their", "they", "would", "could", "here",
 }
 
-# Deprecated / restricted schema types (as of Feb 2026)
+# Schema.org types retired from Google rich results
 DEPRECATED_SCHEMA = {
     "HowTo", "SpecialAnnouncement", "CourseInfo", "EstimatedSalary",
     "LearningVideo", "ClaimReview", "VehicleListing", "PracticeProblems",
 }
-RESTRICTED_SCHEMA = {"FAQPage"}  # government / healthcare only
+FAQ_NOTE = "Google discontinued FAQ rich results on 7 May 2026. Valid FAQPage markup may remain."
+ARTICLE_TYPES = {"Article", "BlogPosting", "NewsArticle", "TechArticle", "ScholarlyArticle",
+                 "Report", "SocialMediaPosting", "LiveBlogPosting", "AnalysisNewsArticle",
+                 "OpinionNewsArticle", "ReviewNewsArticle", "ReportageNewsArticle", "BackgroundNewsArticle"}
 
 
 # ---------------------------------------------------------------------------
@@ -113,7 +116,7 @@ def detect_cms(soup: BeautifulSoup, url: str) -> str:
 # Content extraction (CMS-aware)
 # ---------------------------------------------------------------------------
 
-def extract_content(soup: BeautifulSoup, cms: str) -> dict:
+def extract_content(soup: BeautifulSoup, cms: str, url: str = "") -> dict:
     """
     Extract structured content from the parsed page.
 
@@ -150,27 +153,7 @@ def extract_content(soup: BeautifulSoup, cms: str) -> dict:
     if og_desc:
         result["og_description"] = og_desc.get("content", "")
 
-    # ── Author ─────────────────────────────────────────────────────────────
-    author_tag = (
-        soup.find(attrs={"class": re.compile(r"author|byline", re.I)})
-        or soup.find("span", itemprop="author")
-        or soup.find("a", rel="author")
-    )
-    if author_tag:
-        result["author"] = author_tag.get_text(strip=True)[:100]
-
-    # ── Publish date ───────────────────────────────────────────────────────
-    for sel in [
-        {"itemprop": "datePublished"},
-        {"class": re.compile(r"published|post-date|entry-date", re.I)},
-        {"name": "article:published_time"},
-    ]:
-        date_tag = soup.find(attrs=sel) if isinstance(sel, dict) else None
-        if date_tag:
-            result["publish_date"] = (
-                date_tag.get("content") or date_tag.get("datetime") or date_tag.get_text(strip=True)
-            )[:50]
-            break
+    result.update(_extract_article_metadata(soup, url))
 
     # ── CMS-specific body container ────────────────────────────────────────
     body_container = None
@@ -251,41 +234,267 @@ def extract_content(soup: BeautifulSoup, cms: str) -> dict:
 # JSON-LD structured data extraction
 # ---------------------------------------------------------------------------
 
+def _schema_type_names(value) -> list:
+    """Accept JSON-LD scalar and list types; ignore malformed values."""
+    values = value if isinstance(value, list) else [value]
+    return [v.rsplit("/", 1)[-1].rsplit("#", 1)[-1] for v in values
+            if isinstance(v, str) and v.strip()]
+
+
+def _jsonld_nodes(data, inherited_context=""):
+    """Traverse only top-level arrays and graph wrappers, preserving context."""
+    stack = [(data, inherited_context)]
+    while stack:
+        node, context = stack.pop()
+        if isinstance(node, list):
+            stack.extend((child, context) for child in reversed(node))
+        elif isinstance(node, dict):
+            context = node.get("@context") or context
+            if "@type" in node or "@graph" not in node:
+                yield node, context
+            graph = node.get("@graph")
+            if isinstance(graph, (list, dict)):
+                stack.append((graph, context))
+
+
+def _iter_jsonld(soup: BeautifulSoup):
+    for script in soup.find_all("script", type="application/ld+json"):
+        try:
+            data = json.loads((script.string or "").strip())
+        except (json.JSONDecodeError, RecursionError):
+            continue
+        yield from (node for node, _ in _jsonld_nodes(data))
+
+
+def _text(value, limit=100):
+    return value.strip()[:limit] if isinstance(value, str) else ""
+
+
+def _meta_content(soup, selectors, limit=100, combine=True):
+    # Empty first meta tags must not mask later, valid alternatives.
+    for selector in selectors:
+        values = [_text(tag.get("content"), limit) for tag in soup.find_all("meta", attrs=selector)]
+        values = list(dict.fromkeys(v for v in values if v))
+        if values:
+            return ", ".join(values)[:limit] if combine else values[0]
+    return ""
+
+
+def _in_secondary_area(tag, scope):
+    """Exclude unrelated comments, sidebar widgets and hidden elements."""
+    for ancestor in [tag, *tag.parents]:
+        if ancestor.name in {"aside", "nav", "footer"} or ancestor.has_attr("hidden") or ancestor.get("aria-hidden") == "true":
+            return True
+        tokens = [ancestor.get("id", ""), *ancestor.get("class", [])]
+        if any(re.search(r"(?:^|[-_])(?:comments?|commentlist|sidebar|related|recommended)(?:$|[-_])", str(t), re.I)
+               for t in tokens):
+            return True
+        if ancestor is scope:
+            break
+    return False
+
+
+def _article_scope(soup):
+    main = soup.find("main") or soup
+    articles = [article for article in main.find_all("article")
+                if not _in_secondary_area(article, main)]
+    return articles[0] if len(articles) == 1 else main if not articles else None
+
+
+def _url_value(value):
+    return value.get("@id", "") if isinstance(value, dict) else value
+
+
+def _normalize_article_url(value, base=""):
+    """Normalize an HTTP(S) identity without letting untrusted markup crash parsing."""
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    if not value or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch == "\\" for ch in value):
+        return ""
+    try:
+        raw = urllib.parse.urlsplit(value)
+        # A malformed absolute URL must never be reinterpreted as a relative URL.
+        if raw.scheme and (raw.scheme.lower() not in {"http", "https"} or not raw.netloc):
+            return ""
+        if value.startswith("//") and not raw.netloc:
+            return ""
+        parsed = urllib.parse.urlsplit(urllib.parse.urljoin(base, value))
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            return ""
+        if parsed.netloc.startswith("[") and not re.fullmatch(r"\[[^\]]+\](?::[0-9]+)?", parsed.netloc):
+            return ""
+        if parsed.username is not None or parsed.password is not None:
+            return ""
+        # Accessing .port validates its syntax and range.
+        port = parsed.port
+        netloc = parsed.hostname.lower()
+        if ":" in netloc:
+            netloc = f"[{netloc}]"
+        if port is not None and (parsed.scheme.lower(), port) not in {("http", 80), ("https", 443)}:
+            netloc += f":{port}"
+        return urllib.parse.urlunsplit((parsed.scheme.lower(), netloc, parsed.path.rstrip("/"), parsed.query, ""))
+    except (ValueError, UnicodeError):
+        return ""
+
+
+def _select_article_node(soup, nodes, url=""):
+    candidates = [node for node in nodes if ARTICLE_TYPES.intersection(_schema_type_names(node.get("@type")))]
+    if not candidates:
+        return None
+    canonical = soup.find("link", rel="canonical")
+    supplied_url = _normalize_article_url(url)
+    page_url = _normalize_article_url(canonical.get("href"), supplied_url) if canonical else ""
+    page_url = page_url or supplied_url
+    if page_url:
+        def explicit_identities(node):
+            values = [_url_value(node.get(field)) for field in ("url", "mainEntityOfPage")]
+            values = [value for value in values if isinstance(value, str) and value.strip()]
+            if values:
+                return values
+            # @id may be a non-web identifier; only a web URL is an explicit page identity.
+            node_id = node.get("@id")
+            if isinstance(node_id, str) and node_id.strip().lower().startswith(("https:", "http:", "//")):
+                return [node_id]
+            return []
+
+        def matches(node):
+            identifiers = explicit_identities(node)
+            if not identifiers:
+                identifiers = [node.get("@id")]
+            return any(_normalize_article_url(value, page_url) == page_url for value in identifiers)
+
+        matched = [node for node in candidates if matches(node)]
+        if len(matched) == 1:
+            return matched[0]
+        if matched:
+            candidates = matched
+        else:
+            # Explicitly unrelated or malformed identities cannot be rescued by a
+            # coincidental headline match or a single-candidate heuristic.
+            candidates = [node for node in candidates if not explicit_identities(node)]
+    # A unique article headline matching the page H1 is a reasonable fallback.
+    h1 = (soup.find("main") or soup).find("h1")
+    headline = h1.get_text(" ", strip=True).casefold() if h1 else ""
+    if headline:
+        matched = [node for node in candidates if _text(node.get("headline"), 300).casefold() == headline]
+        if len(matched) == 1:
+            return matched[0]
+    # Avoid attributing metadata to an arbitrary article on listing pages.
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _author_from_jsonld(node, by_id) -> str:
+    if not node:
+        return ""
+    authors = node.get("author")
+    authors = authors if isinstance(authors, list) else [authors]
+    names = []
+    for author in authors:
+        if isinstance(author, dict):
+            name = _text(author.get("name"))
+            if not name and isinstance(author.get("@id"), str):
+                name = _text(by_id.get(author["@id"], {}).get("name"))
+        elif isinstance(author, str):
+            name = _text(by_id.get(author, {}).get("name")) or _text(author)
+        else:
+            name = ""
+        if name and name not in names:
+            names.append(name)
+    return ", ".join(names)[:100]
+
+
+def _extract_article_metadata(soup, url):
+    scope = _article_scope(soup)
+    visible_author = ""
+    visible_date = ""
+    date_value = ""
+    html_author = ""
+    if scope is not None:
+        author_selectors = (
+            '[itemprop="author"]', 'a[rel~="author"]',
+            '[class~="author"]', '[class~="byline"]',
+            '[class~="post-author"]', '[class~="entry-author"]',
+        )
+        for selector in author_selectors:
+            tags = [tag for tag in scope.select(selector) if not _in_secondary_area(tag, scope)]
+            authors = []
+            for tag in tags:
+                name = tag.get_text(" ", strip=True)
+                if tag.name == "meta":
+                    html_author = html_author or _text(tag.get("content"))
+                elif name and name not in authors:
+                    authors.append(name)
+            if authors:
+                visible_author = ", ".join(authors)[:100]
+                break
+        for selector in ('[itemprop="datePublished"]', '[class~="published"]',
+                         '[class~="post-date"]', '[class~="entry-date"]'):
+            for tag in scope.select(selector):
+                if _in_secondary_area(tag, scope):
+                    continue
+                date_value = _text(tag.get("content") or tag.get("datetime") or tag.get_text(" ", strip=True), 50)
+                if date_value:
+                    visible_date = _text(tag.get_text(" ", strip=True), 50) if tag.name != "meta" else ""
+                    break
+            if date_value:
+                break
+
+    nodes = list(_iter_jsonld(soup))
+    by_id = {node["@id"]: node for node in nodes if isinstance(node.get("@id"), str)}
+    article = _select_article_node(soup, nodes, url)
+    schema_author = _author_from_jsonld(article, by_id)
+    schema_date = _text(article.get("datePublished"), 50) if article else ""
+    meta_author = _meta_content(soup, ({"name": "author"}, {"property": "article:author"}))
+    meta_date = _meta_content(soup, ({"property": "article:published_time"}, {"name": "article:published_time"}), 50, combine=False)
+    # Prefer visible evidence, then explicit page metadata, then the selected article node.
+    author, author_source = next(((value, source) for value, source in
+        ((visible_author, "visible"), (html_author, "html_metadata"), (meta_author, "meta"), (schema_author, "jsonld")) if value), ("", ""))
+    publish_date, date_source = next(((value, source) for value, source in
+        ((date_value, "visible" if visible_date else "html_metadata"), (meta_date, "meta"), (schema_date, "jsonld")) if value), ("", ""))
+
+    # A sole time element in the article/main may be the date, but never use a
+    # comment timestamp or explicitly modified date. The source label reflects
+    # the weaker inference.
+    if not publish_date and scope is not None and scope is not soup:
+        times = [tag for tag in scope.find_all("time", datetime=True)
+                 if not _in_secondary_area(tag, scope)
+                 and tag.get("itemprop") != "dateModified"
+                 and not re.search(r"updated|modified", " ".join(tag.get("class", [])), re.I)]
+        if len(times) == 1:
+            publish_date = _text(times[0].get("datetime"), 50)
+            if publish_date:
+                date_source = "time_candidate"
+                visible_date = _text(times[0].get_text(" ", strip=True), 50)
+
+    return {"author": author, "publish_date": publish_date,
+            "author_source": author_source, "publish_date_source": date_source,
+            "visible_author": visible_author, "visible_publish_date": visible_date}
+
+
 def extract_structured_data(soup: BeautifulSoup) -> list:
-    """
-    Extract and parse all <script type="application/ld+json"> blocks.
-    Flags deprecated / restricted types.
-    """
+    """Parse JSON-LD blocks, including arrays and @graph wrappers."""
     blocks = []
     for script in soup.find_all("script", type="application/ld+json"):
         raw = script.string or ""
         try:
             data = json.loads(raw.strip())
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             blocks.append({"error": "invalid_json", "raw_snippet": raw[:120]})
             continue
-
-        schema_type = data.get("@type", "Unknown")
-        status = "active"
-        note = ""
-
-        if schema_type in DEPRECATED_SCHEMA:
-            status = "deprecated"
-            note = f"{schema_type} was deprecated/removed from rich results. Remove or replace."
-        elif schema_type in RESTRICTED_SCHEMA:
-            status = "restricted"
-            note = f"{schema_type} is restricted to government/healthcare authority sites only."
-
-        blocks.append({
-            "@type": schema_type,
-            "@context": data.get("@context", ""),
-            "status": status,
-            "note": note,
-            "has_context": bool(data.get("@context")),
-            "has_type": bool(data.get("@type")),
-            "raw": data,
-        })
-
+        for node, context in _jsonld_nodes(data):
+            schema_types = _schema_type_names(node.get("@type"))
+            schema_type = schema_types[0] if schema_types else "Unknown"
+            deprecated = DEPRECATED_SCHEMA.intersection(schema_types)
+            status = "deprecated" if deprecated else "active"
+            note = f"{', '.join(sorted(deprecated))} was deprecated/removed from Google rich results. Review whether markup is still needed." if deprecated else ""
+            if "FAQPage" in schema_types and not deprecated:
+                note = FAQ_NOTE
+            blocks.append({
+                "@type": schema_type, "@types": schema_types, "@context": context,
+                "status": status, "note": note, "has_context": bool(context),
+                "has_type": bool(schema_types), "raw": node,
+            })
     return blocks
 
 
@@ -471,11 +680,17 @@ def detect_seo_issues(content: dict, structured_data: list, readability: dict) -
 
     # Author attribution (E-E-A-T)
     if not content.get("author"):
-        issues.append({"severity": "Warning", "area": "E-E-A-T", "finding": "No author attribution detected.", "fix": "Add a visible author byline with credentials. Critical post-Dec 2025 E-E-A-T update."})
+        issues.append({"severity": "Warning", "area": "E-E-A-T", "finding": "No author attribution detected.", "fix": "Add a visible author byline with appropriate credentials."})
+
+    elif not content.get("visible_author"):
+        issues.append({"severity": "Info", "area": "E-E-A-T", "finding": "Author metadata found, but no visible article byline detected.", "fix": "Verify that attribution is visible to readers."})
 
     # Publish date
     if not content.get("publish_date"):
         issues.append({"severity": "Info", "area": "Freshness", "finding": "No publish date detected in markup.", "fix": "Add visible publish/update date and datePublished in Article schema."})
+
+    elif content.get("publish_date_source") == "time_candidate":
+        issues.append({"severity": "Info", "area": "Freshness", "finding": "A time element was found; publication date is not explicitly identified.", "fix": "Verify publication date and label it with datePublished."})
 
     # Images: alt text
     missing_alt = [img for img in images if not img.get("alt")]
@@ -494,8 +709,7 @@ def detect_seo_issues(content: dict, structured_data: list, readability: dict) -
         for sd in structured_data:
             if sd.get("status") == "deprecated":
                 issues.append({"severity": "Critical", "area": "Schema", "finding": sd["note"], "fix": "Remove deprecated schema type immediately."})
-            elif sd.get("status") == "restricted":
-                issues.append({"severity": "Warning", "area": "Schema", "finding": sd["note"], "fix": "Remove FAQPage schema unless you are a government or healthcare authority site."})
+            # FAQPage eligibility is reported in the schema note, not as a defect.
 
     # Readability
     fre = readability.get("flesch_reading_ease")
@@ -531,7 +745,7 @@ def main():
     cms = detect_cms(soup, args.url)
 
     # ── Content extraction ─────────────────────────────────────────────────
-    content = extract_content(soup, cms)
+    content = extract_content(soup, cms, args.url)
 
     # ── Structured data ────────────────────────────────────────────────────
     structured_data = extract_structured_data(soup)
@@ -570,6 +784,10 @@ def main():
         "og_description": content["og_description"],
         "author": content["author"],
         "publish_date": content["publish_date"],
+        "author_source": content["author_source"],
+        "publish_date_source": content["publish_date_source"],
+        "visible_author": content["visible_author"],
+        "visible_publish_date": content["visible_publish_date"],
         "labels": content["labels"],
         "headings": {
             "h1": content["h1"],

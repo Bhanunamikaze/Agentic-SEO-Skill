@@ -22,6 +22,8 @@ python3 -m compileall scripts
 - List the exact validation commands you ran.
 - Include sample output paths for generated reports when relevant.
 - Do not commit secrets, local credentials, generated audit reports, screenshots, or virtual environments.
+- Avoid vendor promotion, affiliate/tracking links, unreviewed external tools/skills, automatic downloads, and undisclosed data transfers. Use neutral examples on reserved domains; cite authoritative sources when needed. Review the actual runtime and release package, not just the PR description. Any new network service, credential, or dependency requires explicit maintainer review.
+- Use full, verified commit SHAs for GitHub Actions and preserve least-privilege permissions.
 
 ## Documentation and Reference Updates
 
