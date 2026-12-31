@@ -71,7 +71,7 @@ PAA questions are selected by Google based on semantic relatedness to the primar
 - [ ] Each PAA question should have its own H2 or H3 phrased **exactly as the question** users ask
 - [ ] Directly below each question H-tag: a 30-50 word direct answer paragraph
 - [ ] Avoid filler phrases ("Great question!", "In this article we will...") — Google penalizes these for PAA
-- [ ] Add `FAQPage` schema **only if your site qualifies** (restricted to government/healthcare authority sites post-2023); for others, use `Article` with `speakable`
+- [ ] Publish genuine FAQ content where useful. Optional valid `FAQPage` markup may remain, but Google ceased showing FAQ rich results on May 7, 2026. Do not claim improved AI visibility from the markup; use `Article` where applicable.
 
 **Example HTML structure for PAA:**
 ```html

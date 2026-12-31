@@ -39,7 +39,7 @@ Apply `resources/references/llm-audit-rubric.md` for evidence standards, confide
 - Detect all types (JSON-LD preferred)
 - Validate required properties
 - Identify missing opportunities
-- NEVER recommend HowTo (deprecated) or FAQ (restricted to gov/health)
+- Do not promise Google rich results for HowTo or FAQPage; both rich-result features have been discontinued. Valid FAQPage markup may remain.
 
 ### Images
 - Alt text: present, descriptive, includes keywords where natural

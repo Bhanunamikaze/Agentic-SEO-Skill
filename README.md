@@ -130,13 +130,14 @@ The rubric standardizes:
 - Schema.org types — active, restricted, deprecated
 - Content quality gates & word count minimums
 - Google SEO quick reference
+- Tourism/tour-operator SEO reference
 - LLM audit rubric for consistent outputs
 
 Each reference file carries its own `<!-- Updated: YYYY-MM-DD -->` marker. CI checks those markers with `scripts/reference_freshness.py` and flags stale references for review.
 
 ## 🏭 Industry Templates
 
-Pre-built strategy templates for: **SaaS**, **E-commerce**, **Local Business**, **Publisher/Media**, **Agency**, and **Generic** businesses.
+Pre-built strategy templates for: **SaaS**, **E-commerce**, **Local Business**, **Tour Operators/Tourism**, **Publisher/Media**, **Agency**, and **Generic** businesses.
 
 ---
 
@@ -586,7 +587,7 @@ python3 scripts/generate_report.py "$URL"
 | Rule | Detail |
 |------|--------|
 | **INP not FID** | FID removed Sept 2024. INP is the sole interactivity metric. |
-| **FAQ schema restricted** | FAQPage only for government/healthcare authority sites (Aug 2023) |
+| **FAQ rich results discontinued** | No Google FAQ rich results for any site since May 7, 2026; valid FAQPage markup may remain |
 | **HowTo deprecated** | Rich results removed Sept 2023 |
 | **JSON-LD only** | Never recommend Microdata or RDFa |
 | **E-E-A-T everywhere** | Applies to ALL competitive queries since Dec 2025 |

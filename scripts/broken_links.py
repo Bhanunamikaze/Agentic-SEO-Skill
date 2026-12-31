@@ -125,7 +125,7 @@ def check_broken_links(url: str, internal_only: bool = False,
         "redirected": [],
         "timeout": [],
         "healthy": 0,
-        "summary": {},
+        "summary": {"total": 0, "healthy": 0, "broken": 0, "redirected": 0, "timeout": 0},
         "issues": [],
         "error": None,
     }

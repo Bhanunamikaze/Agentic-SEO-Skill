@@ -5,15 +5,43 @@ on:
     tags:
       - "v*"
 
+permissions:
+  contents: read
+
 jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require release commit on main
+        run: git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Validate tagged sources
+        run: |
+          python -m pip install -r requirements.txt pytest
+          python -m pytest -q
+          python -m compileall scripts
+          python scripts/validate_skill_inventory.py
+          python scripts/reference_freshness.py resources/references --max-age-days 90
+
   package:
+    needs: validate
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Prepare metadata
         run: |
@@ -43,6 +71,13 @@ jobs:
               "${path}" "${STAGE}/"
           done
 
+          # Reject symlinks and special files in the runtime bundle.
+          if find "${STAGE}" ! -type d ! -type f -print -quit | grep -q .; then
+            echo "Unsupported file type in release payload" >&2
+            exit 1
+          fi
+          find "${STAGE}" -type f -printf '%P\n' | sort
+
           mkdir -p dist
           # Archive contents are flat (no top-level dir wrapper); installers
           # auto-detect either layout.
@@ -51,7 +86,7 @@ jobs:
           ls -la dist/
 
       - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ env.PKG_NAME }}
           path: |
@@ -59,7 +94,7 @@ jobs:
             dist/${{ env.PKG_NAME }}.tar.gz
 
       - name: Publish release asset
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: ${{ env.REPO_NAME }} ${{ env.TAG }}
           generate_release_notes: true

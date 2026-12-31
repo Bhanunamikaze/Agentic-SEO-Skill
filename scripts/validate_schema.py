@@ -32,11 +32,25 @@ def validate_jsonld(content: str) -> List[str]:
             errors.append(f"Block {i}: Invalid JSON — {e}")
             continue
 
-        if isinstance(data, list):
-            for item in data:
-                errors.extend(_validate_schema_object(item, i))
-        elif isinstance(data, dict):
-            errors.extend(_validate_schema_object(data, i))
+        stack = [(data, "")]
+        while stack:
+            item, inherited_context = stack.pop()
+            if isinstance(item, list):
+                stack.extend((child, inherited_context) for child in reversed(item))
+                continue
+            if not isinstance(item, dict):
+                errors.append(f"Block {i}: Expected a JSON-LD object")
+                continue
+            context = item.get("@context") or inherited_context
+            graph = item.get("@graph")
+            if isinstance(graph, (dict, list)):
+                stack.append((graph, context))
+                if "@type" not in item:
+                    continue  # A graph wrapper doesn't need a type.
+            normalized = dict(item)
+            if context:
+                normalized.setdefault("@context", context)
+            errors.extend(_validate_schema_object(normalized, i))
 
     return errors
 
@@ -45,6 +59,8 @@ def _validate_schema_object(obj: dict, block_num: int) -> List[str]:
     """Validate a single schema object."""
     errors = []
     prefix = f"Block {block_num}"
+    if not isinstance(obj, dict):
+        return [f"{prefix}: Expected a JSON-LD object"]
 
     # Check @context
     if "@context" not in obj:
@@ -87,13 +103,12 @@ def _validate_schema_object(obj: dict, block_num: int) -> List[str]:
         "PracticeProblem": "retired late 2025 — rich results discontinued",
         "Dataset": "retired late 2025 — rich results discontinued",
     }
-    if schema_type in deprecated:
-        errors.append(f"{prefix}: @type '{schema_type}' is {deprecated[schema_type]}")
+    schema_types = schema_type if isinstance(schema_type, list) else [schema_type]
+    for name in schema_types:
+        if isinstance(name, str) and name in deprecated:
+            errors.append(f"{prefix}: @type '{name}' is {deprecated[name]}")
 
-    # Check for restricted types used incorrectly
-    restricted = {"FAQPage": "restricted to government and healthcare sites only (Aug 2023)"}
-    if schema_type in restricted:
-        errors.append(f"{prefix}: @type '{schema_type}' is {restricted[schema_type]} — verify site qualifies")
+    # Rich-result availability is not schema validity. FAQPage remains valid.
 
     return errors
 

@@ -42,8 +42,8 @@ See `schema/templates.json` for ready-to-use JSON-LD templates for these types.
 
 > **JSON-LD and JavaScript rendering:** Per Google's December 2025 JS SEO guidance, structured data injected via JavaScript may face delayed processing. For time-sensitive markup (especially Product, Offer), include JSON-LD in the initial server-rendered HTML.
 
-### RESTRICTED — only for specific sites:
-- **FAQ**: ONLY for government and healthcare authority sites (restricted Aug 2023)
+### GOOGLE SEARCH FEATURE DISCONTINUED:
+- **FAQPage**: no Google FAQ rich results for any site since May 7, 2026. Valid markup may remain. Do not assign an error or promise improved AI visibility.
 
 ### DEPRECATED — never recommend:
 - **HowTo**: Rich results removed September 2023

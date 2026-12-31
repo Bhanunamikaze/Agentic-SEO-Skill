@@ -107,7 +107,7 @@ Comparison pages are among the highest-converting content types for SaaS, with c
 - Include structured comparison tables with pricing, features, pros/cons
 - Be factually accurate about competitors — verify claims regularly
 - Include customer testimonials from users who switched
-- Add FAQ schema for common comparison questions (valuable for AI search)
+- Use accessible, helpful FAQ content for common comparison questions. Valid FAQPage markup is optional; do not promise Google rich results or AI visibility.
 - Update regularly — stale comparison data damages credibility
 - Cross-reference the `seo-competitor-pages` skill for detailed frameworks
 
