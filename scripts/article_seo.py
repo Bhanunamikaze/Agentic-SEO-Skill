@@ -305,28 +305,74 @@ def _url_value(value):
     return value.get("@id", "") if isinstance(value, dict) else value
 
 
+def _normalize_article_url(value, base=""):
+    """Normalize an HTTP(S) identity without letting untrusted markup crash parsing."""
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    if not value or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch == "\\" for ch in value):
+        return ""
+    try:
+        raw = urllib.parse.urlsplit(value)
+        # A malformed absolute URL must never be reinterpreted as a relative URL.
+        if raw.scheme and (raw.scheme.lower() not in {"http", "https"} or not raw.netloc):
+            return ""
+        if value.startswith("//") and not raw.netloc:
+            return ""
+        parsed = urllib.parse.urlsplit(urllib.parse.urljoin(base, value))
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            return ""
+        if parsed.netloc.startswith("[") and not re.fullmatch(r"\[[^\]]+\](?::[0-9]+)?", parsed.netloc):
+            return ""
+        if parsed.username is not None or parsed.password is not None:
+            return ""
+        # Accessing .port validates its syntax and range.
+        port = parsed.port
+        netloc = parsed.hostname.lower()
+        if ":" in netloc:
+            netloc = f"[{netloc}]"
+        if port is not None and (parsed.scheme.lower(), port) not in {("http", 80), ("https", 443)}:
+            netloc += f":{port}"
+        return urllib.parse.urlunsplit((parsed.scheme.lower(), netloc, parsed.path.rstrip("/"), parsed.query, ""))
+    except (ValueError, UnicodeError):
+        return ""
+
+
 def _select_article_node(soup, nodes, url=""):
     candidates = [node for node in nodes if ARTICLE_TYPES.intersection(_schema_type_names(node.get("@type")))]
     if not candidates:
         return None
     canonical = soup.find("link", rel="canonical")
-    page_url = _text(canonical.get("href"), 2048) if canonical else ""
-    page_url = urllib.parse.urljoin(url, page_url) if page_url else url
-    page_url = urllib.parse.urldefrag(page_url).url.rstrip("/")
+    supplied_url = _normalize_article_url(url)
+    page_url = _normalize_article_url(canonical.get("href"), supplied_url) if canonical else ""
+    page_url = page_url or supplied_url
     if page_url:
+        def explicit_identities(node):
+            values = [_url_value(node.get(field)) for field in ("url", "mainEntityOfPage")]
+            values = [value for value in values if isinstance(value, str) and value.strip()]
+            if values:
+                return values
+            # @id may be a non-web identifier; only a web URL is an explicit page identity.
+            node_id = node.get("@id")
+            if isinstance(node_id, str) and node_id.strip().lower().startswith(("https:", "http:", "//")):
+                return [node_id]
+            return []
+
         def matches(node):
-            for field in ("url", "mainEntityOfPage", "@id"):
-                value = _url_value(node.get(field))
-                if isinstance(value, str) and value:
-                    candidate_url = urllib.parse.urldefrag(urllib.parse.urljoin(page_url, value)).url.rstrip("/")
-                    if candidate_url == page_url:
-                        return True
-            return False
+            identifiers = explicit_identities(node)
+            if not identifiers:
+                identifiers = [node.get("@id")]
+            return any(_normalize_article_url(value, page_url) == page_url for value in identifiers)
+
         matched = [node for node in candidates if matches(node)]
         if len(matched) == 1:
             return matched[0]
         if matched:
             candidates = matched
+        else:
+            # Explicitly unrelated or malformed identities cannot be rescued by a
+            # coincidental headline match or a single-candidate heuristic.
+            candidates = [node for node in candidates if not explicit_identities(node)]
     # A unique article headline matching the page H1 is a reasonable fallback.
     h1 = (soup.find("main") or soup).find("h1")
     headline = h1.get_text(" ", strip=True).casefold() if h1 else ""
@@ -335,18 +381,7 @@ def _select_article_node(soup, nodes, url=""):
         if len(matched) == 1:
             return matched[0]
     # Avoid attributing metadata to an arbitrary article on listing pages.
-    if len(candidates) == 1:
-        node = candidates[0]
-        if page_url:
-            declared = [_url_value(node.get(field)) for field in ("url", "mainEntityOfPage")]
-            node_id = node.get("@id")
-            if isinstance(node_id, str) and node_id.startswith(("https://", "http://")):
-                declared.append(node_id)
-            declared = [v for v in declared if isinstance(v, str) and v]
-            if declared and not any(urllib.parse.urldefrag(urllib.parse.urljoin(page_url, v)).url.rstrip("/") == page_url for v in declared):
-                return None
-        return node
-    return None
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def _author_from_jsonld(node, by_id) -> str:

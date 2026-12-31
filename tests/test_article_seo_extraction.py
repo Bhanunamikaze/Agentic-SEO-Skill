@@ -168,3 +168,58 @@ def test_time_candidate_skips_modified_and_is_not_confirmed_publish_date():
     assert _extract(html)["publish_date"] == ""
     result = _extract(TIME_ELEMENT_ONLY)
     assert result["publish_date_source"] == "time_candidate"
+
+
+def test_invalid_canonical_falls_back_to_supplied_url_and_ignores_unrelated_article():
+    html = """<html><head><link rel="canonical" href="https://[invalid">
+    <script type="application/ld+json">[
+      {"@type":"Article","headline":"Story","url":"https://example.com/other",
+       "author":"Unrelated","datePublished":"2026-01-01"},
+      {"@type":"Article","url":"/story","author":"Correct","datePublished":"2026-12-31"}
+    ]</script></head><body><main><h1>Story</h1></main></body></html>"""
+    soup = BeautifulSoup(html, "html.parser")
+    result = article_seo.extract_content(soup, "generic", "https://example.com/story")
+    assert result["author"] == "Correct"
+    assert result["publish_date"] == "2026-12-31"
+
+
+def test_malformed_jsonld_urls_do_not_crash_or_claim_unrelated_article():
+    import json
+
+    for field, bad in [("url", "https://[invalid"), ("mainEntityOfPage", "http://"),
+                       ("@id", "https://example.com:invalid/story"), ("url", "mailto:writer@example.com"),
+                       ("url", "https://example.com/other")]:
+        node = {"@type": "Article", "headline": "Story", field: bad, "author": "Unrelated"}
+        html = ('<link rel="canonical" href="https://[invalid">'
+                '<script type="application/ld+json">' + json.dumps(node)
+                + '</script><main><h1>Story</h1></main>')
+        result = article_seo.extract_content(BeautifulSoup(html, "html.parser"), "generic",
+                                             "https://example.com/story")
+        assert result["author"] == "", field
+
+
+def test_malformed_article_identity_does_not_crash_cli(monkeypatch, capsys):
+    import json
+
+    html = """<link rel="canonical" href="https://[invalid">
+    <script type="application/ld+json">[
+      {"@type":"Article","url":"https://[invalid","author":"Unrelated"},
+      {"@type":"Article","@id":"https://example.com:broken/story","author":"Unrelated"}
+    ]</script><main><h1>Story</h1></main>"""
+    monkeypatch.setattr(article_seo, "fetch_html", lambda _: html)
+    monkeypatch.setattr(sys, "argv", ["article_seo.py", "https://example.com/story", "--json", "--no-autocomplete"])
+    article_seo.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["author"] == ""
+    assert len(result["structured_data"]) == 2
+
+
+def test_article_url_normalization_has_no_external_resolution():
+    normalize = article_seo._normalize_article_url
+    base = "https://example.com/story"
+    assert normalize("https://EXAMPLE.com:443/story/#headline") == base
+    assert normalize("#article", base) == base
+    assert normalize("/story?source=foo", base) == base + "?source=foo"
+    for bad in ("http://", "https://[broken", "//", "https://example.com:99999",
+                "https://user:secret@example.com", "https://exa mple.com", "javascript:alert(1)"):
+        assert normalize(bad, base) == ""
