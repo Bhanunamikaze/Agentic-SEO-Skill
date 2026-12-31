@@ -28,12 +28,12 @@ def matrix(site: str, paths: list[str] | None = None, timeout: int = 15) -> dict
             allowed_all = allowed_all and allowed
         rows.append({
             "crawler": crawler,
-            "policy": "allowed" if allowed_all else "restricted",
+            "policy": "unknown" if robots.get("access") == "unreachable" else "allowed" if allowed_all else "restricted",
             "paths": decisions,
             "llms_txt_available": llms.get("status") == 200,
-            "alignment": "documented" if llms.get("status") == 200 and allowed_all else "robots_only" if not allowed_all else "allowed_without_llms_txt",
+            "alignment": "unknown" if robots.get("access") == "unreachable" else "documented" if llms.get("status") == 200 and allowed_all else "robots_only" if not allowed_all else "allowed_without_llms_txt",
         })
-    return {"site": base, "robots_url": robots["url"], "robots_status": robots["fetch"].get("status"), "llms_txt_url": base + "/llms.txt", "llms_txt_status": llms.get("status"), "rows": rows}
+    return {"site": base, "robots_url": robots["url"], "robots_status": robots["fetch"].get("status"), "robots_access": robots.get("access"), "llms_txt_url": base + "/llms.txt", "llms_txt_status": llms.get("status"), "rows": rows}
 
 
 def main() -> None:

@@ -4,7 +4,8 @@ set -euo pipefail
 
 REPO_URL="${REPO_URL:-https://github.com/Bhanunamikaze/Agentic-SEO-Skill.git}"
 GITHUB_REPO="${GITHUB_REPO:-Bhanunamikaze/Agentic-SEO-Skill}"
-GITHUB_REF="${GITHUB_REF:-main}"
+GITHUB_REF="${GITHUB_REF:-}"
+EXPECTED_SHA256=""
 SKILL_NAME="seo"
 TARGET="claude"
 TARGET_EXPLICIT=0
@@ -68,7 +69,8 @@ Options:
   --repo-path <path>           Use a specific local checkout as the install source
   --online                     Fetch latest release archive from GitHub instead of cloning.
                                When no --target is supplied, defaults to --target all.
-  --ref <branch-or-tag>        Branch / tag to fetch in --online mode (default: main)
+  --ref <release-tag|commit>   Exact release tag for --online; full Git SHA for --source remote.
+  --sha256 <hex>              Independently obtained SHA-256 for the chosen online package.
   --install-deps               Install Python dependencies (requests, beautifulsoup4)
   --install-playwright         Also install Playwright + Chromium
   --force                      Overwrite an existing installed skill
@@ -81,11 +83,11 @@ Examples:
   bash install.sh --target cursor  --project-dir /path/to/your/project
   bash install.sh --target all     --project-dir /path/to/your/project
   bash install.sh --online
-  bash install.sh --online --ref develop
+  bash install.sh --online --ref v3.0.1
 
 Safer remote install:
-  curl -fsSLO https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/main/install.sh
-  bash install.sh --target claude
+  Download the installer from a reviewed commit, inspect it, then run:
+  bash install.sh --online --target claude
 EOF
 }
 
@@ -480,12 +482,15 @@ install_cline() {
             echo "  Warning: .clinerules already contains Agentic SEO entry (use --force to overwrite)"
             return 0
         fi
-        python3 -c "
+        python3 - "${rules_file}" <<'CLINE_CLEAN'
 import re
-text = open('${rules_file}').read()
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
 text = re.sub(r'<!-- agentic-seo-skill -->.*?<!-- /agentic-seo-skill -->\n?', '', text, flags=re.DOTALL)
-open('${rules_file}', 'w').write(text)
-"
+path.write_text(text, encoding="utf-8")
+CLINE_CLEAN
     fi
 
     {
@@ -509,7 +514,8 @@ while [[ $# -gt 0 ]]; do
         --repo-url)            REPO_URL="${2:-}"; shift 2 ;;
         --source)              SOURCE_MODE="${2:-}"; shift 2 ;;
         --repo-path)           REPO_PATH="${2:-}"; shift 2 ;;
-        --ref)                 GITHUB_REF="${2:-}"; shift 2 ;;
+        --ref)                 GITHUB_REF="${2:-}"; [[ -n "${GITHUB_REF}" ]] || { echo "Missing --ref value" >&2; exit 1; }; shift 2 ;;
+        --sha256)              EXPECTED_SHA256="${2:-}"; [[ -n "${EXPECTED_SHA256}" ]] || { echo "Missing --sha256 value" >&2; exit 1; }; shift 2 ;;
         --install-deps)        INSTALL_DEPS=1; shift ;;
         --install-playwright)  INSTALL_PLAYWRIGHT=1; INSTALL_DEPS=1; shift ;;
         --online)              ONLINE_MODE=1; FORCE=1; shift ;;
@@ -543,107 +549,404 @@ SCRIPT_DIR="$(cd "$(dirname "${SCRIPT_PATH}")" && pwd)"
 SRC_DIR=""
 SHOULD_CLONE=0
 
+# This helper is embedded so a reviewed standalone installer needs no mutable
+# secondary script download. Keep it byte-identical to release_tools/install_payload.py.
+package_helper() {
+    python3 -I - "$@" <<'SEO_PAYLOAD_HELPER'
+"""Stdlib-only installer payload verifier. Embedded identically in both installers."""
+import hashlib
+import hmac
+import io
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+import tarfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import unicodedata
+import zipfile
+from pathlib import Path
+
+MAX_PACKAGE = 64 * 1024 * 1024
+MAX_EXPANDED = 128 * 1024 * 1024
+MAX_FILE = 32 * 1024 * 1024
+MAX_MEMBERS = 4000
+DIGEST = re.compile(r"[0-9a-fA-F]{64}\Z")
+REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}\Z")
+HOSTS = {"api.github.com", "github.com", "release-assets.githubusercontent.com",
+         "objects.githubusercontent.com", "github-releases.githubusercontent.com"}
+REQUIRED = ("SKILL.md", "scripts", "resources")
+BAD_WINDOWS_NAMES = {"CON", "PRN", "AUX", "NUL"} | {
+    f"{prefix}{i}" for prefix in ("COM", "LPT") for i in range(1, 10)
+} | {"COM\u00b9", "COM\u00b2", "COM\u00b3", "LPT\u00b9", "LPT\u00b2", "LPT\u00b3"}
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def valid_url(url):
+    p = urllib.parse.urlsplit(url)
+    if (p.scheme != "https" or p.hostname not in HOSTS or p.username is not None
+            or p.password is not None or p.port not in (None, 443)):
+        raise ValueError("Unexpected download origin")
+
+
+class SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        valid_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch(url, limit):
+    valid_url(url)
+    opener = urllib.request.build_opener(SafeRedirect())
+    request = urllib.request.Request(url, headers={"User-Agent": "Agentic-SEO-Skill-Installer"})
+    with opener.open(request, timeout=30) as response:
+        valid_url(response.geturl())
+        data = response.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("Download exceeds size limit")
+    return data
+
+
+def asset_digest(asset):
+    raw = asset.get("digest")
+    if raw is None or raw == "":
+        return ""
+    if not isinstance(raw, str) or not raw.startswith("sha256:") or not DIGEST.fullmatch(raw[7:]):
+        raise ValueError("Invalid release asset digest")
+    return raw[7:].lower()
+
+
+def verify_digest(data, expected):
+    if not expected or not hmac.compare_digest(sha256(data), expected.lower()):
+        raise ValueError("SHA-256 checksum mismatch")
+
+
+def select_asset(release, name, repo, tag):
+    matches = [a for a in release.get("assets", []) if isinstance(a, dict) and a.get("name") == name]
+    if len(matches) > 1:
+        raise ValueError("Duplicate release asset")
+    if not matches:
+        return None
+    asset = matches[0]
+    expected = f"https://github.com/{repo}/releases/download/{tag}/{name}"
+    if asset.get("browser_download_url") != expected:
+        raise ValueError("Release asset URL does not match the requested repository, tag and filename")
+    return asset
+
+
+def parse_manifest(data, name):
+    matches = []
+    for line in data.decode("ascii").splitlines():
+        match = re.fullmatch(r"([0-9a-fA-F]{64}) [ *]([A-Za-z0-9_.-]+)", line)
+        if not match:
+            raise ValueError("Malformed SHA256SUMS")
+        if match[2] == name:
+            matches.append(match[1].lower())
+    if len(matches) != 1:
+        raise ValueError("SHA256SUMS lacks exactly one entry for the selected package")
+    return matches[0]
+
+
+def download_release(repo, ref, kind, expected="", get=fetch):
+    if not REPOSITORY.fullmatch(repo) or any(p in {".", ".."} for p in repo.split("/")):
+        raise ValueError("Invalid GitHub repository")
+    if ref and not TAG.fullmatch(ref):
+        raise ValueError("--ref requires an exact release tag (not a branch or arbitrary URL)")
+    if expected and not DIGEST.fullmatch(expected):
+        raise ValueError("--sha256 requires 64 hexadecimal digits")
+    if kind not in ("zip", "tar.gz"):
+        raise ValueError("Invalid archive type")
+    endpoint = ("releases/tags/" + urllib.parse.quote(ref, safe="")) if ref else "releases/latest"
+    release = json.loads(get(f"https://api.github.com/repos/{repo}/{endpoint}", 2 * 1024 * 1024))
+    tag = release.get("tag_name", "")
+    if not isinstance(tag, str) or not TAG.fullmatch(tag) or (ref and ref != tag) or release.get("draft"):
+        raise ValueError("Unexpected release identity")
+    name = f"{repo.split('/')[1]}-{tag}.{kind}"
+    asset = select_asset(release, name, repo, tag)
+    if not asset:
+        raise ValueError("No matching packaged release asset; use a reviewed local checkout instead")
+    digest = asset_digest(asset)
+    manifest_asset = select_asset(release, "SHA256SUMS", repo, tag)
+    manifest_hash = ""
+    if manifest_asset:
+        manifest_data = get(manifest_asset["browser_download_url"], 65536)
+        if asset_digest(manifest_asset):
+            verify_digest(manifest_data, asset_digest(manifest_asset))
+        manifest_hash = parse_manifest(manifest_data, name)
+    values = [x.lower() for x in (digest, manifest_hash, expected) if x]
+    if not values or len(set(values)) != 1:
+        raise ValueError("No verified checksum or conflicting release checksums; use --sha256 with an independently verified digest or a reviewed local checkout")
+    if not manifest_asset:
+        print("Legacy release: using GitHub's asset SHA-256 or your explicitly supplied checksum.", file=sys.stderr)
+    data = get(asset["browser_download_url"], MAX_PACKAGE)
+    size = asset.get("size")
+    if isinstance(size, int) and len(data) != size:
+        raise ValueError("Release asset size mismatch")
+    verify_digest(data, values[0])
+    print(f"Verified release {tag}: {name} (SHA-256 {values[0]})", file=sys.stderr)
+    return data
+
+
+def clean_parts(name):
+    # Validate using portable Windows/Linux filename rules before writing anything.
+    if not isinstance(name, str) or "\\" in name or name.startswith("/") or "\x00" in name:
+        raise ValueError("Unsafe archive member path")
+    name = name.rstrip("/")
+    while name.startswith("./"):
+        name = name[2:]
+    if name in ("", "."):
+        return ()
+    parts = tuple(name.split("/"))
+    for part in parts:
+        if (part in ("", ".", "..") or part.endswith((" ", "."))
+                or any(c in '<>:"|?*' or ord(c) < 32 or ord(c) == 127 for c in part)
+                or part.split(".")[0].upper() in BAD_WINDOWS_NAMES):
+            raise ValueError("Unsafe archive member path")
+    return parts
+
+
+def collect_members(archive, kind):
+    if kind == "zip":
+        source = archive.infolist()
+    else:
+        source = archive
+    members = []
+    total = 0
+    for count, item in enumerate(source):
+        if count >= MAX_MEMBERS:
+            raise ValueError("Archive has too many entries")
+        if kind == "zip":
+            # Reject Unix symlinks and other special modes; Windows reparse attribute too.
+            mode = item.external_attr >> 16
+            typ = stat.S_IFMT(mode)
+            is_dir = item.is_dir()
+            if typ not in (0, stat.S_IFDIR if is_dir else stat.S_IFREG) or item.external_attr & 0x400:
+                raise ValueError("Unsupported archive member type")
+            if item.flag_bits & 1:
+                raise ValueError("Encrypted archive member")
+            raw_name = item.orig_filename
+            size = item.file_size
+        else:
+            if not (item.isfile() or item.isdir()) or getattr(item, "sparse", None):
+                raise ValueError("Unsupported archive member type")
+            is_dir = item.isdir()
+            raw_name = item.name
+            size = item.size
+        path = clean_parts(raw_name)
+        if not path:
+            if not is_dir or size:
+                raise ValueError("Invalid archive root")
+            continue
+        if size < 0 or size > MAX_FILE or (is_dir and size):
+            raise ValueError("Archive member exceeds size limit")
+        total += size
+        if total > MAX_EXPANDED:
+            raise ValueError("Archive exceeds expansion limit")
+        members.append((path, is_dir, size, item))
+    return members
+
+
+def validated_entries(members):
+    # Accept legacy single wrapper directory and the current flat archive.
+    roots = {path[0] for path, *_ in members}
+    strip = 0 if "SKILL.md" in roots else 1
+    if strip and len(roots) != 1:
+        raise ValueError("Invalid release package root")
+    entries = []
+    seen = {}
+    explicit = set()
+    for path, is_dir, size, item in members:
+        path = path[strip:]
+        if not path:
+            if not is_dir:
+                raise ValueError("Invalid release wrapper")
+            continue
+        if any(part.startswith(".") or part in {"__pycache__", "tests", "tmp"} for part in path) or path[-1].endswith(".pyc") or path[-1] == "plan.md" or (path[-1].startswith("seo-report-") and path[-1].endswith(".html")):
+            raise ValueError("Unexpected hidden/generated file in release package")
+        if path[0] not in REQUIRED or (path[0] == "SKILL.md" and (len(path) != 1 or is_dir)):
+            raise ValueError("Release archive includes a path outside the runtime allowlist")
+        if path[0] in ("scripts", "resources") and len(path) == 1 and not is_dir:
+            raise ValueError("Required payload directory is not a directory")
+        # Case-insensitive duplicate and ancestor checks prevent Windows aliases.
+        for i in range(1, len(path) + 1):
+            prefix = path[:i]
+            key = tuple(unicodedata.normalize('NFC', p).casefold() for p in prefix)
+            desired_directory = i < len(path) or is_dir
+            if key in seen and seen[key] != (prefix, desired_directory):
+                raise ValueError("Archive path/type collision")
+            seen[key] = (prefix, desired_directory)
+        key = tuple(unicodedata.normalize('NFC', p).casefold() for p in path)
+        if key in explicit:
+            raise ValueError("Duplicate archive path")
+        explicit.add(key)
+        entries.append((path, is_dir, size, item))
+    if (("SKILL.md",), False) not in seen.values() or any(
+            ((name,), True) not in seen.values() for name in ("scripts", "resources")):
+        raise ValueError("Release archive does not contain a complete skill")
+    if any(not any(not is_dir and p[0] == name for p, is_dir, *_ in entries) for name in ("scripts", "resources")):
+        raise ValueError("Release archive contains an empty runtime directory")
+    return entries
+
+
+def validate_local(root):
+    root = Path(root)
+    def check(path, expected=None):
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise ValueError("Symbolic links/junctions are not supported in skill payloads")
+        if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            raise ValueError("Unsupported file type in skill payload")
+        if expected == "directory" and not stat.S_ISDIR(info.st_mode):
+            raise ValueError("Missing required payload directory")
+        if expected == "file" and not stat.S_ISREG(info.st_mode):
+            raise ValueError("Missing required payload file")
+        if expected != "root":
+            clean_parts(path.name)
+    check(root, "root")
+    check(root / "SKILL.md", "file")
+    for name in ("scripts", "resources"):
+        directory = root / name
+        check(directory, "directory")
+        for current, dirs, files in os.walk(directory, followlinks=False):
+            for child in dirs + files:
+                check(Path(current) / child)
+
+
+def safe_extract(data, kind, destination):
+    destination = Path(destination)
+    # Extraction is only into a new directory; manual extraction never brings in
+    # links or executes archive content, and uses exclusive file creation.
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("Extraction destination already exists")
+    if len(data) > MAX_PACKAGE:
+        raise ValueError("Archive exceeds size limit")
+    opener = zipfile.ZipFile(io.BytesIO(data)) if kind == "zip" else tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+    with opener as archive:
+        entries = validated_entries(collect_members(archive, kind))
+        destination.mkdir(mode=0o700)
+        try:
+            for path, is_dir, size, item in entries:
+                target = destination.joinpath(*path)
+                if is_dir:
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                source = archive.open(item) if kind == "zip" else archive.extractfile(item)
+                if source is None:
+                    raise ValueError("Cannot read archive member")
+                with source, target.open("xb") as output:
+                    remaining = size
+                    while remaining:
+                        chunk = source.read(min(remaining, 65536))
+                        if not chunk:
+                            raise ValueError("Truncated archive member")
+                        output.write(chunk)
+                        remaining -= len(chunk)
+                    if source.read(1):
+                        raise ValueError("Archive member exceeds declared size")
+                if os.name != "nt":
+                    # No setuid, setgid, sticky or executable bits from untrusted metadata.
+                    mode = item.external_attr >> 16 if kind == 'zip' else item.mode
+                    executable = path[0] == 'scripts' and target.suffix in ('.sh', '.py') and mode & 0o111
+                    target.chmod(0o755 if executable else 0o644)
+            validate_local(destination)
+        except BaseException:
+            shutil.rmtree(destination)
+            raise
+    return destination
+
+
+def main():
+    try:
+        mode = sys.argv[1]
+        if mode == "local":
+            validate_local(sys.argv[2])
+        elif mode == "name":
+            if len(clean_parts(sys.argv[2])) != 1:
+                raise ValueError("Invalid skill directory name")
+        elif mode == "online":
+            repo, ref, kind, checksum, destination = sys.argv[2:]
+            data = download_release(repo, '' if ref == '-' else ref, kind, '' if checksum == '-' else checksum)
+            print(safe_extract(data, kind, destination).resolve())
+        else:
+            raise ValueError("Invalid package verification mode")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, tarfile.TarError,
+            zipfile.BadZipFile, urllib.error.URLError) as exc:
+        print(f"Error: package verification failed ({exc})", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+SEO_PAYLOAD_HELPER
+}
+
 # ── Source resolution ─────────────────────────────────────────────────────────
 
+if [[ ! "${SKILL_NAME}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ || "${SKILL_NAME}" == *. ]]; then
+    echo "Error: --skill-name must be one portable directory component" >&2
+    exit 1
+fi
+package_helper name "${SKILL_NAME}"
+if [[ "${GITHUB_REF}" == "-" || ( -n "${EXPECTED_SHA256}" && ! "${EXPECTED_SHA256}" =~ ^[0-9a-fA-F]{64}$ ) ]]; then
+    echo "Error: invalid release ref or checksum" >&2
+    exit 1
+fi
+if [[ -n "${EXPECTED_SHA256}" && "${ONLINE_MODE}" -ne 1 ]]; then
+    echo "Error: --sha256 applies only to --online" >&2
+    exit 1
+fi
+
 if [[ "${ONLINE_MODE}" -eq 1 ]]; then
-    require_cmd curl
-    require_cmd tar
+    if [[ -n "${REPO_PATH}" || "${SOURCE_MODE}" != "auto" ]]; then
+        echo "Error: --online cannot be combined with another source mode" >&2
+        exit 1
+    fi
     TEMP_DIR="$(mktemp -d)"
-    EXTRACT_DIR="${TEMP_DIR}/extracted"
-    mkdir -p "${EXTRACT_DIR}"
-    PKG="${TEMP_DIR}/package"
-
-    # Resolve a download URL. Preference order:
-    #   1. The first .tar.gz / .tgz asset listed on the latest release.
-    #   2. The latest release source tarball (always exists for any tag).
-    #   3. The configured branch archive (final fallback).
-    echo "Fetching latest release info from ${GITHUB_REPO}..."
-    RELEASE_JSON=$(curl -fsSL "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" 2>/dev/null || true)
-    LATEST_TAG=$(printf '%s' "${RELEASE_JSON}" | grep '"tag_name":' | head -n 1 | sed -E 's/.*"tag_name": *"([^"]+)".*/\1/' || true)
-
-    DOWNLOAD_URL=""
-    DOWNLOAD_DESC=""
-    if [[ -n "${LATEST_TAG}" && "${LATEST_TAG}" != "null" ]]; then
-        echo "  Latest release: ${LATEST_TAG}"
-        ASSET_URL=$(
-            printf '%s' "${RELEASE_JSON}" \
-                | grep -oE '"browser_download_url": *"[^"]+\.(tar\.gz|tgz)"' \
-                | head -n 1 \
-                | sed -E 's/.*"browser_download_url": *"([^"]+)".*/\1/' || true
-        )
-        if [[ -n "${ASSET_URL}" ]]; then
-            DOWNLOAD_URL="${ASSET_URL}"
-            DOWNLOAD_DESC="release asset: $(basename "${ASSET_URL}")"
-        else
-            DOWNLOAD_URL="https://github.com/${GITHUB_REPO}/archive/refs/tags/${LATEST_TAG}.tar.gz"
-            DOWNLOAD_DESC="source archive for tag ${LATEST_TAG}"
-        fi
-    fi
-    if [[ -z "${DOWNLOAD_URL}" ]]; then
-        DOWNLOAD_URL="https://github.com/${GITHUB_REPO}/archive/refs/heads/${GITHUB_REF}.tar.gz"
-        DOWNLOAD_DESC="branch archive: ${GITHUB_REF}"
-    fi
-    echo "  Downloading ${DOWNLOAD_DESC}..."
-    if ! curl -fsSL -o "${PKG}" "${DOWNLOAD_URL}"; then
-        echo "Error: download failed: ${DOWNLOAD_URL}" >&2
-        exit 1
-    fi
-    if ! tar -xzf "${PKG}" -C "${EXTRACT_DIR}"; then
-        echo "Error: extract failed for ${PKG}" >&2
-        exit 1
-    fi
-    rm -f "${PKG}"
-
-    # Locate SKILL.md. Release-asset tarballs may be flat (SKILL.md at root);
-    # GitHub source tarballs nest contents under a single top-level dir like
-    # `Repo-Tag/`. Support either.
-    if [[ -f "${EXTRACT_DIR}/SKILL.md" ]]; then
-        SRC_DIR="${EXTRACT_DIR}"
-    else
-        SRC_DIR=""
-        for d in "${EXTRACT_DIR}"/*/; do
-            if [[ -f "${d}SKILL.md" ]]; then
-                SRC_DIR="${d%/}"
-                break
-            fi
-        done
-        if [[ -z "${SRC_DIR}" ]]; then
-            echo "Error: downloaded archive did not contain SKILL.md." >&2
-            echo "  Source URL: ${DOWNLOAD_URL}" >&2
-            echo "  Extract dir: ${EXTRACT_DIR}" >&2
-            echo "  Top-level entries:" >&2
-            ls -1 "${EXTRACT_DIR}" 2>/dev/null | head -15 | sed 's/^/    /' >&2
-            exit 1
-        fi
-    fi
-    echo "Using downloaded package source: ${SRC_DIR}"
+    SRC_DIR="$(package_helper online "${GITHUB_REPO}" "${GITHUB_REF}" tar.gz "${EXPECTED_SHA256}" "${TEMP_DIR}/extracted")"
+    echo "Using verified release source: ${SRC_DIR}"
 elif [[ -n "${REPO_PATH}" ]]; then
     SRC_DIR="$(resolve_dir "${REPO_PATH}")"
     echo "Using repo path source: ${SRC_DIR}"
-elif [[ "${SOURCE_MODE}" == "local" ]]; then
-    SRC_DIR="${SCRIPT_DIR}"
-    echo "Using local source: ${SRC_DIR}"
 elif [[ "${SOURCE_MODE}" == "remote" ]]; then
     SHOULD_CLONE=1
-elif [[ -f "${SCRIPT_DIR}/SKILL.md" ]]; then
+elif [[ "${SOURCE_MODE}" == "local" || -f "${SCRIPT_DIR}/SKILL.md" ]]; then
     SRC_DIR="${SCRIPT_DIR}"
     echo "Using local source: ${SRC_DIR}"
 else
-    SHOULD_CLONE=1
+    echo "Error: local checkout not found; pass --online for a verified release or --repo-path for a reviewed checkout." >&2
+    exit 1
 fi
 
 if [[ "${SHOULD_CLONE}" -eq 1 ]]; then
     require_cmd git
-    TEMP_DIR="$(mktemp -d)"
-    echo "Cloning source repo: ${REPO_URL}"
-    if ! git clone --depth 1 "${REPO_URL}" "${TEMP_DIR}/repo" >/dev/null 2>&1; then
-        echo "Error: failed to clone source repo: ${REPO_URL}" >&2
-        echo "Tip: pass --repo-path <local-path> or --online to avoid cloning." >&2
+    if [[ ! "${GITHUB_REF}" =~ ^[0-9a-fA-F]{40}$ || "${REPO_URL}" != https://* ]]; then
+        echo "Error: --source remote requires an HTTPS repo URL and --ref with a reviewed full 40-character commit SHA." >&2
         exit 1
     fi
+    TEMP_DIR="$(mktemp -d)"
     SRC_DIR="${TEMP_DIR}/repo"
-    echo "Using remote source: ${SRC_DIR}"
+    git init -q "${SRC_DIR}"
+    git -C "${SRC_DIR}" -c protocol.allow=never -c protocol.https.allow=always fetch --no-tags --depth 1 --no-recurse-submodules -- "${REPO_URL}" "${GITHUB_REF}"
+    if [[ "$(git -C "${SRC_DIR}" rev-parse FETCH_HEAD)" != "$(printf '%s' "${GITHUB_REF}" | tr 'A-F' 'a-f')" ]]; then
+        echo "Error: fetched commit identity mismatch" >&2
+        exit 1
+    fi
+    git -C "${SRC_DIR}" -c core.hooksPath=/dev/null checkout --detach FETCH_HEAD
+    echo "Using pinned remote source: ${SRC_DIR}"
 fi
+
+# Validate source before any target is touched, even for explicit local installs.
+package_helper local "${SRC_DIR}"
 
 if [[ ! -f "${SRC_DIR}/SKILL.md" ]]; then
     echo "Error: SKILL.md not found in source directory: ${SRC_DIR}" >&2
@@ -703,12 +1006,12 @@ if [[ "${INSTALL_DEPS}" -eq 1 ]]; then
     if [[ -f "${SRC_DIR}/requirements.txt" ]] && python3 -m pip install --user -r "${SRC_DIR}/requirements.txt"; then
         echo "  Installed dependencies from requirements.txt"
         DEPS_OK=1
-    elif python3 -m pip install --user requests beautifulsoup4; then
-        echo "  Installed requests + beautifulsoup4"
+    elif python3 -m pip install --user requests beautifulsoup4 lxml; then
+        echo "  Installed requests + beautifulsoup4 + lxml"
         DEPS_OK=1
     else
         echo "  Warning: could not auto-install Python dependencies. Install manually:"
-        echo "    python3 -m pip install --user requests beautifulsoup4"
+        echo "    python3 -m pip install --user requests beautifulsoup4 lxml"
     fi
 
     if [[ "${INSTALL_PLAYWRIGHT}" -eq 1 ]]; then

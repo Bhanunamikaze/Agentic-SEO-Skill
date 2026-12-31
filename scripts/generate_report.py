@@ -11,6 +11,8 @@ Usage:
 """
 
 import argparse
+import base64
+import hashlib
 import html as html_lib
 import json
 import os
@@ -51,6 +53,60 @@ DEFAULT_SCORING_CONFIG = {
         "duplicate_content": {"weight": 5, "label": "Content Uniqueness"},
     },
 }
+
+
+
+# No report data is interpolated into this script.
+REPORT_SCRIPT = """
+function toggleSection(id) {
+    const body = document.getElementById('body-' + id);
+    const chevron = document.getElementById('chevron-' + id);
+    body.classList.toggle('open');
+    chevron.classList.toggle('open');
+}
+function scrollToSection(id) {
+    const el = document.getElementById('section-' + id);
+    if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        // Auto-open
+        const body = document.getElementById('body-' + id);
+        const chevron = document.getElementById('chevron-' + id);
+        if (!body.classList.contains('open')) {
+            body.classList.add('open');
+            chevron.classList.add('open');
+        }
+    }
+}
+function toggleTheme() {
+    const html = document.documentElement;
+    const btn = document.querySelector('.theme-toggle');
+    if (html.getAttribute('data-theme') === 'light') {
+        html.removeAttribute('data-theme');
+        btn.textContent = '🌙';
+    } else {
+        html.setAttribute('data-theme', 'light');
+        btn.textContent = '☀️';
+    }
+}
+// Auto-open issues section
+document.getElementById('body-issues').classList.add('open');
+document.getElementById('chevron-issues').classList.add('open');
+
+// Only fixed, locally generated controls can trigger these actions.
+document.querySelectorAll('[data-toggle-section]').forEach(el => {
+    el.addEventListener('click', () => toggleSection(el.dataset.toggleSection));
+});
+document.querySelectorAll('[data-scroll-section]').forEach(el => {
+    el.addEventListener('click', () => scrollToSection(el.dataset.scrollSection));
+});
+document.querySelector('[data-toggle-theme]').addEventListener('click', toggleTheme);
+"""
+REPORT_SCRIPT_HASH = base64.b64encode(hashlib.sha256(REPORT_SCRIPT.encode("utf-8")).digest()).decode("ascii")
+
+
+def _h(value) -> str:
+    """Render an untrusted value as text, never as markup or an attribute fragment."""
+    return html_lib.escape(str(value) if value is not None else "—", quote=True)
 
 
 def load_scoring_config(path: str = SCORING_CONFIG_PATH) -> dict:
@@ -331,7 +387,11 @@ def build_environment_fixes(data: dict) -> list:
             "Set `PAGESPEED_API_KEY` in your environment or `.env` file (see `.env.example`), then rerun. The CLI also accepts `--api-key`. Prioritize LCP/INP/CLS fixes from that output.",
         )
 
-    if rd.get("flesch_reading_ease", 100) < 40 or rd.get("avg_sentence_length", 0) > 25:
+    flesch = rd.get("flesch_reading_ease")
+    avg_sentence = rd.get("avg_sentence_length", 0)
+    if isinstance(flesch, (int, float)) and (
+        flesch < 40 or (isinstance(avg_sentence, (int, float)) and avg_sentence > 25)
+    ):
         add(
             "warning",
             "Content readability is difficult",
@@ -365,7 +425,7 @@ def render_environment_fixes(fixes: list) -> str:
         fix = html_lib.escape(item.get("fix", ""), quote=True)
         html += (
             f'<div class="issue-item {sev if sev in ("critical","warning","info") else "info"}">'
-            f'<span class="issue-badge">{badge}</span>'
+            f'<span class="issue-badge">{_h(badge)}</span>'
             f'<div><strong>{title}</strong><br>'
             f'<span style="color:var(--text-muted)">{reason}</span><br>'
             f'<span><strong>Fix:</strong> {fix}</span></div></div>'
@@ -451,7 +511,9 @@ def calculate_overall_score(data: dict, scoring_config: dict | None = None) -> d
 
     # Robots score
     rob = data["sections"].get("robots", {})
-    if rob.get("status") == 200:
+    if rob.get("access") == "unreachable":
+        scores["robots"] = None
+    elif rob.get("status") == 200:
         base = 60
         if rob.get("sitemaps"):
             base += 20
@@ -459,7 +521,7 @@ def calculate_overall_score(data: dict, scoring_config: dict | None = None) -> d
                          if "not managed" not in s)
         base += min(20, ai_managed * 2)
         scores["robots"] = min(100, base)
-    elif rob.get("status") == 404:
+    elif rob.get("status") == 404 or rob.get("access") == "unavailable":
         scores["robots"] = 20
     else:
         scores["robots"] = 0
@@ -516,8 +578,10 @@ def calculate_overall_score(data: dict, scoring_config: dict | None = None) -> d
 
     # Readability score
     rd = data["sections"].get("readability", {})
-    flesch = rd.get("flesch_reading_ease", 0)
-    if flesch >= 60:
+    flesch = rd.get("flesch_reading_ease")
+    if not isinstance(flesch, (int, float)):
+        scores["readability"] = None
+    elif flesch >= 60:
         scores["readability"] = 100
     elif flesch >= 30:
         scores["readability"] = 50 + int((flesch - 30) * (50 / 30))
@@ -590,15 +654,17 @@ def calculate_overall_score(data: dict, scoring_config: dict | None = None) -> d
     
     overall = round(weighted_sum / total_weight) if total_weight else 0
 
-    # Coerce any None scores to 0 to prevent UI crashes
-    for k in list(scores.keys()):
-        if scores[k] is None:
-            scores[k] = 0
+    # Keep numeric category values compatible with existing consumers; expose
+    # unavailable categories explicitly so renderers show N/A, not a false zero.
+    unavailable = [k for k, v in scores.items() if v is None]
+    for k in unavailable:
+        scores[k] = 0
 
     return {
         "overall": overall,
         "categories": scores,
         "weights": weights,
+        "unavailable_categories": unavailable,
         "scoring_version": scoring_config.get("version"),
     }
 
@@ -609,7 +675,7 @@ def render_recommendations(section_data: dict) -> str:
     if isinstance(recs, dict):
         items = [f"{k}: {v}" for k, v in recs.items()]
     elif isinstance(recs, list):
-        items = recs
+        items = list(recs)
     else:
         items = []
     # Also check opportunities from pagespeed
@@ -625,12 +691,12 @@ def render_recommendations(section_data: dict) -> str:
         for issue in issues[:15]:
             if isinstance(issue, dict):
                 sev = severity_map.get(issue.get("severity", "info").lower(), "info")
-                badge = html_lib.escape(issue.get("severity", "INFO").upper(), quote=True)
+                badge = str(issue.get("severity", "INFO")).upper()
                 finding = html_lib.escape(str(issue.get("finding", "")), quote=True)
                 fix = html_lib.escape(str(issue.get("fix", "")), quote=True)
                 issues_html += (
                     f'<div class="issue-item {sev}">'
-                    f'<span class="issue-badge">{badge}</span>'
+                    f'<span class="issue-badge">{_h(badge)}</span>'
                     f'<div><strong>{finding}</strong>'
                     f'{f"<br><span style=&quot;color:var(--text-muted)&quot;>Fix: {fix}</span>" if fix else ""}'
                     f'</div></div>'
@@ -645,7 +711,7 @@ def render_recommendations(section_data: dict) -> str:
         html += '<div style="margin-top:16px"><h3 style="font-size:0.95rem;margin-bottom:8px;">💡 Recommendations</h3>'
         for item in items[:15]:
             item_str = str(item) if not isinstance(item, str) else item
-            html += f'<div class="issue-item info"><span class="issue-badge">FIX</span> {item_str}</div>'
+            html += f'<div class="issue-item info"><span class="issue-badge">FIX</span> {_h(item_str)}</div>'
         html += '</div>'
     return html
 
@@ -705,7 +771,7 @@ def render_all_recommendations(data: dict) -> str:
         if isinstance(recs, dict):
             items = [f"{k}: {v}" for k, v in recs.items()]
         elif isinstance(recs, list):
-            items = recs
+            items = list(recs)
         else:
             items = []
         opps = section.get("opportunities", [])
@@ -713,20 +779,21 @@ def render_all_recommendations(data: dict) -> str:
             items.extend(opps)
         if key == "readability":
             for rw in section.get("sentence_rewrites", [])[:3]:
-                cur = html_lib.escape(str(rw.get("current", ""))[:180], quote=True)
-                sug = html_lib.escape(str(rw.get("suggested", ""))[:180], quote=True)
+                cur = str(rw.get("current", ""))[:180]
+                sug = str(rw.get("suggested", ""))[:180]
                 items.append(f"Rewrite: {cur} → {sug}")
         if items:
             html += f'<h3 style="font-size:0.95rem;margin:16px 0 8px;">{label}</h3>'
             for item in items[:10]:
-                html += f'<div class="issue-item info"><span class="issue-badge">FIX</span> {item}</div>'
+                html += f'<div class="issue-item info"><span class="issue-badge">FIX</span> {_h(item)}</div>'
     return html if html else '<p style="color:var(--green)">✅ No recommendations — everything looks good!</p>'
 
 
 def _markdown_cell(value) -> str:
-    """Escape a value for use in a compact Markdown table cell."""
-    text = str(value or "").replace("\n", " ").replace("|", "\\|").strip()
-    return re.sub(r"\s+", " ", text)
+    """Render evidence literally in Markdown, including HTML and link syntax."""
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    text = html_lib.escape(text, quote=False)
+    return re.sub(r"([\\`*_{\[\]}()!|~])", r"\\\1", text)
 
 
 def _severity_rank(severity: str) -> int:
@@ -809,8 +876,8 @@ def render_markdown_report(data: dict, scores: dict, scoring_config: dict | None
     lines = [
         "# Full Audit Report",
         "",
-        f"- URL: `{data.get('url', '')}`",
-        f"- Generated: `{data.get('timestamp', '')}`",
+        f"- URL: {_markdown_cell(data.get('url', ''))}",
+        f"- Generated: {_markdown_cell(data.get('timestamp', ''))}",
         f"- Overall score: `{scores.get('overall', 0)}/100`",
         f"- Score confidence: `{score_confidence}`",
         f"- Scoring version: `{scores.get('scoring_version', scoring_config.get('version', 'unknown'))}`",
@@ -824,7 +891,7 @@ def render_markdown_report(data: dict, scores: dict, scoring_config: dict | None
     weights = scores.get("weights", {})
     for key, weight in weights.items():
         label = labels.get(key, key.replace("_", " ").title())
-        score = scores.get("categories", {}).get(key, 0)
+        score = "N/A" if key in scores.get("unavailable_categories", []) else scores.get("categories", {}).get(key, 0)
         lines.append(f"| {_markdown_cell(label)} | {weight} | {score} |")
 
     lines.extend(["", "## Findings", ""])
@@ -844,6 +911,9 @@ def render_markdown_report(data: dict, scores: dict, scoring_config: dict | None
         lines.append("No confirmed findings were produced by the completed checks.")
 
     lines.extend(["", "## Measurement Notes", ""])
+    if scores.get("unavailable_categories"):
+        unscored = ", ".join(labels.get(key, key) for key in scores["unavailable_categories"])
+        lines.append(f"Not scored (unavailable or not applicable): {_markdown_cell(unscored)}.")
     if error_count:
         lines.append(f"{error_count} checks returned errors or incomplete measurements; treat affected scores as directional.")
     else:
@@ -874,7 +944,7 @@ def render_action_plan(data: dict, scores: dict) -> str:
     lines = [
         "# Action Plan",
         "",
-        f"- URL: `{data.get('url', '')}`",
+        f"- URL: {_markdown_cell(data.get('url', ''))}",
         f"- Overall score: `{scores.get('overall', 0)}/100`",
         "",
         "## Priority Fixes",
@@ -981,7 +1051,7 @@ def generate_html(data: dict, scores: dict) -> str:
     issues_html = ""
     for issue in sorted(all_issues, key=lambda x: {"critical": 0, "warning": 1, "info": 2}[x["severity"]]):
         badge_class = issue["severity"]
-        issues_html += f'<div class="issue-item {badge_class}"><span class="issue-badge">{badge_class.upper()}</span> {issue["text"]}</div>\n'
+        issues_html += f'<div class="issue-item {badge_class}"><span class="issue-badge">{badge_class.upper()}</span> {_h(issue["text"])}</div>\n'
 
     # Build category cards
     category_labels = {
@@ -1005,6 +1075,7 @@ def generate_html(data: dict, scores: dict) -> str:
     category_cards = ""
     for key, (icon, label) in category_labels.items():
         score = scores["categories"].get(key, 0)
+        score_available = key not in scores.get("unavailable_categories", []) and score is not None
         if score is None:
             score = 0
         if score >= 80:
@@ -1013,16 +1084,18 @@ def generate_html(data: dict, scores: dict) -> str:
             ring_color = "#eab308"
         else:
             ring_color = "#ef4444"
+        if not score_available:
+            ring_color = "var(--card-border)"
         dash = round(score * 2.51327, 1)  # circumference = 251.327
         category_cards += f'''
-        <div class="category-card" onclick="scrollToSection('{key}')">
+        <div class="category-card" data-scroll-section="{key}">
             <svg class="ring" viewBox="0 0 90 90">
                 <circle cx="45" cy="45" r="40" fill="none" stroke="var(--card-border)" stroke-width="6"/>
                 <circle cx="45" cy="45" r="40" fill="none" stroke="{ring_color}" stroke-width="6"
                     stroke-dasharray="{dash} 251.327" stroke-linecap="round"
                     transform="rotate(-90 45 45)" class="ring-progress"/>
             </svg>
-            <div class="ring-label">{score}</div>
+            <div class="ring-label">{_h(score if score_available else "N/A")}</div>
             <div class="category-icon">{icon}</div>
             <div class="category-name">{label}</div>
         </div>'''
@@ -1030,9 +1103,9 @@ def generate_html(data: dict, scores: dict) -> str:
     # Security details
     security_rows = ""
     for header, value in sec.get("headers_present", {}).items():
-        security_rows += f'<tr><td>{header}</td><td><span class="badge pass">Present</span></td><td class="mono">{value[:60]}</td></tr>'
+        security_rows += f'<tr><td>{_h(header)}</td><td><span class="badge pass">Present</span></td><td class="mono">{_h(str(value)[:60])}</td></tr>'
     for header, desc in sec.get("headers_missing", {}).items():
-        security_rows += f'<tr><td>{header}</td><td><span class="badge critical">Missing</span></td><td>{desc}</td></tr>'
+        security_rows += f'<tr><td>{_h(header)}</td><td><span class="badge critical">Missing</span></td><td>{_h(desc)}</td></tr>'
 
     # Social meta details
     social_rows = ""
@@ -1041,11 +1114,11 @@ def generate_html(data: dict, scores: dict) -> str:
     for tag in ["og:title", "og:description", "og:image", "og:url", "og:type", "og:site_name"]:
         val = og.get(tag, "")
         status = '<span class="badge pass">✅</span>' if val else '<span class="badge critical">Missing</span>'
-        social_rows += f'<tr><td>{tag}</td><td>{status}</td><td>{val[:60] if val else "—"}</td></tr>'
+        social_rows += f'<tr><td>{tag}</td><td>{status}</td><td>{_h(str(val)[:60] if val else "—")}</td></tr>'
     for tag in ["twitter:card", "twitter:title", "twitter:description", "twitter:image", "twitter:site"]:
         val = tw.get(tag, "")
         status = '<span class="badge pass">✅</span>' if val else '<span class="badge warning">Missing</span>'
-        social_rows += f'<tr><td>{tag}</td><td>{status}</td><td>{val[:60] if val else "—"}</td></tr>'
+        social_rows += f'<tr><td>{tag}</td><td>{status}</td><td>{_h(str(val)[:60] if val else "—")}</td></tr>'
 
     # AI Crawlers details
     ai_rows = ""
@@ -1056,14 +1129,14 @@ def generate_html(data: dict, scores: dict) -> str:
             badge = '<span class="badge warning">Unmanaged</span>'
         else:
             badge = '<span class="badge info">Info</span>'
-        ai_rows += f'<tr><td>{crawler}</td><td>{badge}</td><td>{status}</td></tr>'
+        ai_rows += f'<tr><td>{_h(crawler)}</td><td>{badge}</td><td>{_h(status)}</td></tr>'
 
     # Broken links details
     broken_rows = ""
     for link in bl.get("broken", [])[:20]:
         status = link.get("status") or link.get("error", "?")
         loc = "Internal" if link.get("is_internal") else "External"
-        broken_rows += f'<tr><td><span class="badge {"critical" if link.get("is_internal") else "warning"}">{loc}</span></td><td class="mono">{status}</td><td class="link-url">{link["url"][:80]}</td><td>{link.get("anchor_text", "")[:40]}</td></tr>'
+        broken_rows += f'<tr><td><span class="badge {"critical" if link.get("is_internal") else "warning"}">{loc}</span></td><td class="mono">{_h(status)}</td><td class="link-url">{_h(link["url"][:80])}</td><td>{_h(link.get("anchor_text", "")[:40])}</td></tr>'
 
     bl_summary = bl.get("summary", {})
     bl_total = bl_summary.get("total", 0)
@@ -1073,7 +1146,7 @@ def generate_html(data: dict, scores: dict) -> str:
     # Internal links details
     orphan_rows = ""
     for orphan in il.get("orphan_candidates", [])[:15]:
-        orphan_rows += f'<tr><td class="link-url">{orphan["url"][:80]}</td><td>{orphan["incoming_links"]}</td></tr>'
+        orphan_rows += f'<tr><td class="link-url">{_h(orphan["url"][:80])}</td><td>{_h(orphan["incoming_links"])}</td></tr>'
 
     il_pages = il.get("pages_crawled", 0)
     il_total = il.get("total_internal_links", 0)
@@ -1086,9 +1159,9 @@ def generate_html(data: dict, scores: dict) -> str:
         time_ms = hop.get("time_ms", 0)
         if hop.get("final"):
             icon_c = "pass" if 200 <= status < 300 else "critical"
-            redirect_rows += f'<tr><td>{hop["step"]}</td><td><span class="badge {icon_c}">{status}</span></td><td class="link-url">{hop["url"][:80]}</td><td>{time_ms}ms</td><td>FINAL</td></tr>'
+            redirect_rows += f'<tr><td>{_h(hop["step"])}</td><td><span class="badge {icon_c}">{_h(status)}</span></td><td class="link-url">{_h(hop["url"][:80])}</td><td>{_h(time_ms)}ms</td><td>FINAL</td></tr>'
         else:
-            redirect_rows += f'<tr><td>{hop["step"]}</td><td><span class="badge warning">{status}</span></td><td class="link-url">{hop["url"][:80]}</td><td>{time_ms}ms</td><td>{hop.get("redirect_type", "")}</td></tr>'
+            redirect_rows += f'<tr><td>{_h(hop["step"])}</td><td><span class="badge warning">{_h(status)}</span></td><td class="link-url">{_h(hop["url"][:80])}</td><td>{_h(time_ms)}ms</td><td>{_h(hop.get("redirect_type", ""))}</td></tr>'
 
     # Anchor text chart data
     anchor_data = il.get("anchor_texts", {})
@@ -1098,14 +1171,15 @@ def generate_html(data: dict, scores: dict) -> str:
         max_val = max(v for _, v in anchor_items) if anchor_items else 1
         for text, count in anchor_items:
             pct = round(count / max_val * 100)
-            anchor_bars += f'<div class="bar-row"><span class="bar-label">{text[:25]}</span><div class="bar-track"><div class="bar-fill" style="width:{pct}%"></div></div><span class="bar-value">{count}</span></div>'
+            anchor_bars += f'<div class="bar-row"><span class="bar-label">{_h(text[:25])}</span><div class="bar-track"><div class="bar-fill" style="width:{pct}%"></div></div><span class="bar-value">{_h(count)}</span></div>'
 
     html = f'''<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-{REPORT_SCRIPT_HASH}'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>SEO Report — {domain}</title>
+<title>SEO Report — {_h(domain)}</title>
 <style>
 :root {{
     --bg: #0f172a;
@@ -1133,7 +1207,7 @@ def generate_html(data: dict, scores: dict) -> str:
 }}
 * {{ margin: 0; padding: 0; box-sizing: border-box; }}
 body {{
-    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     background: var(--bg);
     color: var(--text);
     line-height: 1.6;
@@ -1291,18 +1365,15 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
     .container {{ padding: 16px; }}
 }}
 </style>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 </head>
 <body>
 
-<div class="theme-toggle" onclick="toggleTheme()" title="Toggle theme">🌙</div>
+<div class="theme-toggle" data-toggle-theme="" title="Toggle theme">🌙</div>
 
 <div class="header">
     <div class="container">
         <h1>SEO Analysis Report</h1>
-        <div class="domain">{domain}</div>
+        <div class="domain">{_h(domain)}</div>
         <div class="timestamp">Generated: {datetime.fromisoformat(timestamp).strftime("%B %d, %Y at %I:%M %p")}</div>
     </div>
 </div>
@@ -1346,7 +1417,7 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
 
     <!-- Environment Detection -->
     <div class="section" id="section-environment">
-        <div class="section-header" onclick="toggleSection('environment')">
+        <div class="section-header" data-toggle-section="environment">
             <h2>🧭 Environment Detection (LLM-Inferred)</h2>
             <span class="chevron" id="chevron-environment">▼</span>
         </div>
@@ -1365,7 +1436,7 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
 
     <!-- Environment-specific Fix Plan -->
     <div class="section" id="section-env_fixes">
-        <div class="section-header" onclick="toggleSection('env_fixes')">
+        <div class="section-header" data-toggle-section="env_fixes">
             <h2>🛠️ Environment-Specific Fix Plan</h2>
             <span class="chevron" id="chevron-env_fixes">▼</span>
         </div>
@@ -1376,7 +1447,7 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
 
     <!-- Issues Summary -->
     <div class="section" id="section-issues">
-        <div class="section-header" onclick="toggleSection('issues')">
+        <div class="section-header" data-toggle-section="issues">
             <h2>🚨 All Issues ({len(all_issues)})</h2>
             <span class="chevron" id="chevron-issues">▼</span>
         </div>
@@ -1387,7 +1458,7 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
 
     <!-- Security Headers -->
     <div class="section" id="section-security">
-        <div class="section-header" onclick="toggleSection('security')">
+        <div class="section-header" data-toggle-section="security">
             <h2>🔒 Security Headers <span class="badge {"pass" if scores["categories"].get("security",0) >= 80 else "warning" if scores["categories"].get("security",0) >= 50 else "critical"}">{scores["categories"].get("security",0)}/100</span></h2>
             <span class="chevron" id="chevron-security">▼</span>
         </div>
@@ -1406,7 +1477,7 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
 
     <!-- Social Meta -->
     <div class="section" id="section-social">
-        <div class="section-header" onclick="toggleSection('social')">
+        <div class="section-header" data-toggle-section="social">
             <h2>📱 Social Meta Tags <span class="badge {"pass" if scores["categories"].get("social",0) >= 80 else "warning" if scores["categories"].get("social",0) >= 50 else "critical"}">{scores["categories"].get("social",0)}/100</span></h2>
             <span class="chevron" id="chevron-social">▼</span>
         </div>
@@ -1420,16 +1491,17 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
 
     <!-- AI Crawlers -->
     <div class="section" id="section-robots">
-        <div class="section-header" onclick="toggleSection('robots')">
-            <h2>🤖 Robots & AI Crawlers <span class="badge {"pass" if scores["categories"].get("robots",0) >= 80 else "warning" if scores["categories"].get("robots",0) >= 50 else "critical"}">{scores["categories"].get("robots",0)}/100</span></h2>
+        <div class="section-header" data-toggle-section="robots">
+            <h2>🤖 Robots & AI Crawlers <span class="badge {"info" if "robots" in scores.get("unavailable_categories", []) else "pass" if scores["categories"].get("robots",0) >= 80 else "warning" if scores["categories"].get("robots",0) >= 50 else "critical"}">{"N/A" if "robots" in scores.get("unavailable_categories", []) else str(scores["categories"].get("robots",0)) + "/100"}</span></h2>
             <span class="chevron" id="chevron-robots">▼</span>
         </div>
         <div class="section-body" id="body-robots">
             <div class="summary-row">
-                <div class="summary-item"><div class="val">{rob.get("status", "?")}</div><div class="lbl">robots.txt</div></div>
+                <div class="summary-item"><div class="val">{_h(rob.get("status", "?"))}</div><div class="lbl">robots.txt</div></div>
                 <div class="summary-item"><div class="val">{len(rob.get("sitemaps", []))}</div><div class="lbl">Sitemaps</div></div>
                 <div class="summary-item"><div class="val">{len(rob.get("user_agents", {}))}</div><div class="lbl">User-Agents</div></div>
             </div>
+            {'<p style="color:var(--text-muted)">Robots.txt could not be fetched reliably. Crawler policy is unknown, not verified allowed.</p>' if rob.get("access") == "unreachable" else '<p style="color:var(--text-muted)">Robots.txt is unavailable; no explicit crawler policy was verified.</p>' if rob.get("access") == "unavailable" else ''}
             <h3 style="margin: 16px 0 8px; font-size: 0.95rem;">AI Crawler Management</h3>
             <table>
                 <thead><tr><th>Crawler</th><th>Status</th><th>Details</th></tr></thead>
@@ -1440,16 +1512,16 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
 
     <!-- Broken Links -->
     <div class="section" id="section-broken_links">
-        <div class="section-header" onclick="toggleSection('broken_links')">
-            <h2>🔗 Broken Links <span class="badge {"pass" if bl_broken == 0 else "critical"}">{bl_broken} broken / {bl_total} total</span></h2>
+        <div class="section-header" data-toggle-section="broken_links">
+            <h2>🔗 Broken Links <span class="badge {"pass" if bl_broken == 0 else "critical"}">{_h(bl_broken)} broken / {_h(bl_total)} total</span></h2>
             <span class="chevron" id="chevron-broken_links">▼</span>
         </div>
         <div class="section-body" id="body-broken_links">
             <div class="summary-row">
-                <div class="summary-item"><div class="val" style="color:var(--green)">{bl_healthy}</div><div class="lbl">Healthy</div></div>
-                <div class="summary-item"><div class="val" style="color:var(--red)">{bl_broken}</div><div class="lbl">Broken</div></div>
-                <div class="summary-item"><div class="val" style="color:var(--yellow)">{bl_summary.get("redirected", 0)}</div><div class="lbl">Redirected</div></div>
-                <div class="summary-item"><div class="val" style="color:var(--orange)">{bl_summary.get("timeout", 0)}</div><div class="lbl">Timeout</div></div>
+                <div class="summary-item"><div class="val" style="color:var(--green)">{_h(bl_healthy)}</div><div class="lbl">Healthy</div></div>
+                <div class="summary-item"><div class="val" style="color:var(--red)">{_h(bl_broken)}</div><div class="lbl">Broken</div></div>
+                <div class="summary-item"><div class="val" style="color:var(--yellow)">{_h(bl_summary.get("redirected", 0))}</div><div class="lbl">Redirected</div></div>
+                <div class="summary-item"><div class="val" style="color:var(--orange)">{_h(bl_summary.get("timeout", 0))}</div><div class="lbl">Timeout</div></div>
             </div>
             {"<table><thead><tr><th>Type</th><th>Status</th><th>URL</th><th>Anchor</th></tr></thead><tbody>" + broken_rows + "</tbody></table>" if broken_rows else '<p style="color:var(--green);margin-top:12px">✅ No broken links found</p>'}
         </div>
@@ -1457,15 +1529,15 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
 
     <!-- Internal Links -->
     <div class="section" id="section-internal_links">
-        <div class="section-header" onclick="toggleSection('internal_links')">
+        <div class="section-header" data-toggle-section="internal_links">
             <h2>🕸️ Internal Link Structure <span class="badge {"pass" if scores["categories"].get("internal_links",0) >= 80 else "warning" if scores["categories"].get("internal_links",0) >= 50 else "critical"}">{scores["categories"].get("internal_links",0)}/100</span></h2>
             <span class="chevron" id="chevron-internal_links">▼</span>
         </div>
         <div class="section-body" id="body-internal_links">
             <div class="summary-row">
-                <div class="summary-item"><div class="val">{il_pages}</div><div class="lbl">Pages Crawled</div></div>
-                <div class="summary-item"><div class="val">{il_total}</div><div class="lbl">Internal Links</div></div>
-                <div class="summary-item"><div class="val">{il_dist.get("avg", 0)}</div><div class="lbl">Avg Links/Page</div></div>
+                <div class="summary-item"><div class="val">{_h(il_pages)}</div><div class="lbl">Pages Crawled</div></div>
+                <div class="summary-item"><div class="val">{_h(il_total)}</div><div class="lbl">Internal Links</div></div>
+                <div class="summary-item"><div class="val">{_h(il_dist.get("avg", 0))}</div><div class="lbl">Avg Links/Page</div></div>
                 <div class="summary-item"><div class="val">{len(il.get("orphan_candidates", []))}</div><div class="lbl">Orphan Pages</div></div>
             </div>
             {f'<h3 style="margin:16px 0 8px;font-size:0.95rem;">Top Anchor Texts</h3>' + anchor_bars if anchor_bars else ''}
@@ -1475,8 +1547,8 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
 
     <!-- Redirects -->
     <div class="section" id="section-redirects">
-        <div class="section-header" onclick="toggleSection('redirects')">
-            <h2>↪️ Redirect Chain <span class="badge {"pass" if red.get("total_hops", 0) <= 1 else "warning"}">{red.get("total_hops", 0)} hops</span></h2>
+        <div class="section-header" data-toggle-section="redirects">
+            <h2>↪️ Redirect Chain <span class="badge {"pass" if red.get("total_hops", 0) <= 1 else "warning"}">{_h(red.get("total_hops", 0))} hops</span></h2>
             <span class="chevron" id="chevron-redirects">▼</span>
         </div>
         <div class="section-body" id="body-redirects">
@@ -1486,7 +1558,7 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
 
     <!-- llms.txt -->
     <div class="section" id="section-llms_txt">
-        <div class="section-header" onclick="toggleSection('llms_txt')">
+        <div class="section-header" data-toggle-section="llms_txt">
             <h2>🧠 AI Search Readiness (llms.txt) <span class="badge {"pass" if llm.get("exists") else "critical"}">{"Found" if llm.get("exists") else "Not Found"}</span></h2>
             <span class="chevron" id="chevron-llms_txt">▼</span>
         </div>
@@ -1494,24 +1566,24 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
             <div class="summary-row">
                 <div class="summary-item"><div class="val">{"✅" if llm.get("exists") else "❌"}</div><div class="lbl">llms.txt</div></div>
                 <div class="summary-item"><div class="val">{"✅" if llm.get("full_exists") else "❌"}</div><div class="lbl">llms-full.txt</div></div>
-                <div class="summary-item"><div class="val">{llm.get("quality", {}).get("score", 0)}</div><div class="lbl">Quality Score</div></div>
+                <div class="summary-item"><div class="val">{_h(llm.get("quality", {}).get("score", 0))}</div><div class="lbl">Quality Score</div></div>
             </div>
-            {"".join(f'<div class="issue-item warning"><span class="issue-badge">TIP</span> {s}</div>' for s in llm.get("quality", {}).get("suggestions", []))}
+            {"".join(f'<div class="issue-item warning"><span class="issue-badge">TIP</span> {_h(s)}</div>' for s in llm.get("quality", {}).get("suggestions", []))}
         </div>
     </div>
 
     <!-- PageSpeed / Core Web Vitals -->
     <div class="section" id="section-pagespeed">
-        <div class="section-header" onclick="toggleSection('pagespeed')">
+        <div class="section-header" data-toggle-section="pagespeed">
             <h2>⚡ Performance & Core Web Vitals <span class="badge {"pass" if scores["categories"].get("pagespeed",0) >= 80 else "warning" if scores["categories"].get("pagespeed",0) >= 50 else "critical"}">{scores["categories"].get("pagespeed",0)}/100</span></h2>
             <span class="chevron" id="chevron-pagespeed">▼</span>
         </div>
         <div class="section-body" id="body-pagespeed">
             <div class="summary-row">
-                <div class="summary-item"><div class="val">{psi.get("performance_score", "?")}</div><div class="lbl">Performance</div></div>
-                <div class="summary-item"><div class="val">{psi.get("field_data", psi.get("lab_data", {})).get("LCP", "?")}</div><div class="lbl">LCP</div></div>
-                <div class="summary-item"><div class="val">{psi.get("field_data", psi.get("lab_data", {})).get("INP", psi.get("field_data", psi.get("lab_data", {})).get("TBT", "?"))}</div><div class="lbl">INP/TBT</div></div>
-                <div class="summary-item"><div class="val">{psi.get("field_data", psi.get("lab_data", {})).get("CLS", "?")}</div><div class="lbl">CLS</div></div>
+                <div class="summary-item"><div class="val">{_h(psi.get("performance_score", "?"))}</div><div class="lbl">Performance</div></div>
+                <div class="summary-item"><div class="val">{_h(psi.get("field_data", psi.get("lab_data", {})).get("LCP", "?"))}</div><div class="lbl">LCP</div></div>
+                <div class="summary-item"><div class="val">{_h(psi.get("field_data", psi.get("lab_data", {})).get("INP", psi.get("field_data", psi.get("lab_data", {})).get("TBT", "?")))}</div><div class="lbl">INP/TBT</div></div>
+                <div class="summary-item"><div class="val">{_h(psi.get("field_data", psi.get("lab_data", {})).get("CLS", "?"))}</div><div class="lbl">CLS</div></div>
             </div>
             {'<div class="issue-item warning"><span class="issue-badge">NOTE</span> <div><strong>PageSpeed API returned an error or was rate-limited.</strong><br><span style="color:var(--text-muted)">Set <code>PAGESPEED_API_KEY</code> in a <code>.env</code> file (see <code>.env.example</code>) or export it in your shell, then rerun. The CLI also accepts <code>--api-key</code>. The LLM can still analyze Core Web Vitals by reading the page directly.</span></div></div>' if psi.get('error') or psi.get('performance_score', 0) == 0 else ''}
             {render_recommendations(psi)}
@@ -1520,7 +1592,7 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
 
     <!-- On-Page SEO -->
     <div class="section" id="section-onpage">
-        <div class="section-header" onclick="toggleSection('onpage')">
+        <div class="section-header" data-toggle-section="onpage">
             <h2>📝 On-Page SEO <span class="badge {"pass" if scores["categories"].get("onpage",0) >= 80 else "warning" if scores["categories"].get("onpage",0) >= 50 else "critical"}">{scores["categories"].get("onpage",0)}/100</span></h2>
             <span class="chevron" id="chevron-onpage">▼</span>
         </div>
@@ -1534,10 +1606,10 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
             <table>
                 <thead><tr><th>Element</th><th>Value</th><th>Length</th></tr></thead>
                 <tbody>
-                    <tr><td>Title</td><td>{(op.get('title','') or '—')[:70]}</td><td>{len(op.get('title','') or '')}</td></tr>
-                    <tr><td>Meta Description</td><td>{(op.get('meta_description','') or '—')[:100]}</td><td>{len(op.get('meta_description','') or '')}</td></tr>
-                    <tr><td>H1</td><td>{(op.get('h1',[''])[0] if isinstance(op.get('h1'), list) and op.get('h1') else op.get('h1','') or '—')[:70]}</td><td>—</td></tr>
-                    <tr><td>Canonical</td><td class="link-url">{op.get('canonical','—')[:80]}</td><td>—</td></tr>
+                    <tr><td>Title</td><td>{_h((op.get('title','') or '—')[:70])}</td><td>{len(op.get('title','') or '')}</td></tr>
+                    <tr><td>Meta Description</td><td>{_h((op.get('meta_description','') or '—')[:100])}</td><td>{len(op.get('meta_description','') or '')}</td></tr>
+                    <tr><td>H1</td><td>{_h((op.get('h1',[''])[0] if isinstance(op.get('h1'), list) and op.get('h1') else op.get('h1','') or '—')[:70])}</td><td>—</td></tr>
+                    <tr><td>Canonical</td><td class="link-url">{_h(str(op.get('canonical') or '—')[:80])}</td><td>—</td></tr>
                 </tbody>
             </table>
             {render_recommendations(op)}
@@ -1546,16 +1618,16 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
 
     <!-- Readability -->
     <div class="section" id="section-readability">
-        <div class="section-header" onclick="toggleSection('readability')">
-            <h2>📖 Readability <span class="badge {"pass" if scores["categories"].get("readability",0) >= 80 else "warning" if scores["categories"].get("readability",0) >= 50 else "critical"}">{scores["categories"].get("readability",0)}/100</span></h2>
+        <div class="section-header" data-toggle-section="readability">
+            <h2>📖 Readability <span class="badge {"info" if "readability" in scores.get("unavailable_categories", []) else "pass" if scores["categories"].get("readability",0) >= 80 else "warning" if scores["categories"].get("readability",0) >= 50 else "critical"}">{"N/A" if "readability" in scores.get("unavailable_categories", []) else str(scores["categories"].get("readability",0)) + "/100"}</span></h2>
             <span class="chevron" id="chevron-readability">▼</span>
         </div>
         <div class="section-body" id="body-readability">
             <div class="summary-row">
-                <div class="summary-item"><div class="val">{rd.get('flesch_reading_ease', '?')}</div><div class="lbl">Flesch Score</div></div>
-                <div class="summary-item"><div class="val">{rd.get('flesch_kincaid_grade', '?')}</div><div class="lbl">Grade Level</div></div>
-                <div class="summary-item"><div class="val">{rd.get('word_count', '?')}</div><div class="lbl">Words</div></div>
-                <div class="summary-item"><div class="val">{rd.get('estimated_reading_time_min', '?')} min</div><div class="lbl">Read Time</div></div>
+                <div class="summary-item"><div class="val">{_h(rd.get('flesch_reading_ease') if rd.get('flesch_reading_ease') is not None else 'N/A')}</div><div class="lbl">Flesch Score</div></div>
+                <div class="summary-item"><div class="val">{_h(rd.get('flesch_kincaid_grade') if rd.get('flesch_kincaid_grade') is not None else 'N/A')}</div><div class="lbl">Grade Level</div></div>
+                <div class="summary-item"><div class="val">{_h(rd.get('word_count', '?') if rd.get('word_count_reliable', True) else 'N/A')}</div><div class="lbl">Words</div></div>
+                <div class="summary-item"><div class="val">{_h(str(rd.get('estimated_reading_time_min')) + ' min' if rd.get('estimated_reading_time_min') is not None else 'N/A')}</div><div class="lbl">Read Time</div></div>
             </div>
             {render_recommendations(rd)}
             {render_readability_rewrites(rd)}
@@ -1564,13 +1636,13 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
 
     <!-- Article SEO Extractor -->
     <div class="section" id="section-article">
-        <div class="section-header" onclick="toggleSection('article')">
+        <div class="section-header" data-toggle-section="article">
             <h2>📄 Article Info & Keywords <span class="badge {"pass" if scores["categories"].get("article",0) >= 80 else "warning" if scores["categories"].get("article",0) >= 50 else "critical"}">{scores["categories"].get("article",0)}/100</span></h2>
             <span class="chevron" id="chevron-article">▼</span>
         </div>
         <div class="section-body" id="body-article">
             <div class="summary-row">
-                <div class="summary-item"><div class="val">{art.get('word_count', '?')}</div><div class="lbl">Words</div></div>
+                <div class="summary-item"><div class="val">{_h(art.get('word_count', '?') if art.get('readability', {}).get('word_count_reliable', True) else 'N/A')}</div><div class="lbl">Words</div></div>
                 <div class="summary-item"><div class="val">{len(art.get('headings', dict()).get('h2', []))}</div><div class="lbl">H2 Headings</div></div>
                 <div class="summary-item"><div class="val">{len(art.get('images', []))}</div><div class="lbl">Images</div></div>
             </div>
@@ -1579,8 +1651,8 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
                 <thead><tr><th>Target Keyword</th><th>LSI / Related Keywords</th></tr></thead>
                 <tbody>
                     <tr>
-                        <td style="font-weight: 600; color: var(--accent);">{art.get('target_keyword', '—')}</td>
-                        <td>{', '.join(art.get('lsi_keywords', [])) if art.get('lsi_keywords') else '—'}</td>
+                        <td style="font-weight: 600; color: var(--accent);">{_h(art.get('target_keyword', '—'))}</td>
+                        <td>{_h(', '.join(art.get('lsi_keywords', [])) if art.get('lsi_keywords') else '—')}</td>
                     </tr>
                 </tbody>
             </table>
@@ -1590,7 +1662,7 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
 
     <!-- Entity SEO -->
     <div class="section" id="section-entity">
-        <div class="section-header" onclick="toggleSection('entity')">
+        <div class="section-header" data-toggle-section="entity">
             <h2>🏛️ Entity SEO <span class="badge {"pass" if scores["categories"].get("entity",0) >= 50 else "warning" if scores["categories"].get("entity",0) >= 20 else "critical"}">{scores["categories"].get("entity",0)}/100</span></h2>
             <span class="chevron" id="chevron-entity">▼</span>
         </div>
@@ -1598,7 +1670,7 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
             <div class="summary-row">
                 <div class="summary-item"><div class="val">{'✅' if ent.get('wikidata', {}).get('found') else '❌'}</div><div class="lbl">Wikidata</div></div>
                 <div class="summary-item"><div class="val">{'✅' if ent.get('wikipedia', {}).get('found') else '❌'}</div><div class="lbl">Wikipedia</div></div>
-                <div class="summary-item"><div class="val">{ent.get('sameas_analysis', {}).get('total_found', 0)}</div><div class="lbl">sameAs Links</div></div>
+                <div class="summary-item"><div class="val">{_h(ent.get('sameas_analysis', {}).get('total_found', 0))}</div><div class="lbl">sameAs Links</div></div>
                 <div class="summary-item"><div class="val">{len(ent.get('issues', []))}</div><div class="lbl">Issues</div></div>
             </div>
             {render_recommendations(ent)}
@@ -1607,16 +1679,16 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
 
     <!-- Link Profile -->
     <div class="section" id="section-link_profile">
-        <div class="section-header" onclick="toggleSection('link_profile')">
+        <div class="section-header" data-toggle-section="link_profile">
             <h2>🔗 Link Profile <span class="badge {"pass" if scores["categories"].get("link_profile",0) >= 70 else "warning" if scores["categories"].get("link_profile",0) >= 40 else "critical"}">{scores["categories"].get("link_profile",0)}/100</span></h2>
             <span class="chevron" id="chevron-link_profile">▼</span>
         </div>
         <div class="section-body" id="body-link_profile">
             <div class="summary-row">
-                <div class="summary-item"><div class="val">{lp.get('pages_crawled', '?')}</div><div class="lbl">Pages Crawled</div></div>
-                <div class="summary-item"><div class="val">{lp.get('avg_internal_links_per_page', '?')}</div><div class="lbl">Avg Links/Page</div></div>
-                <div class="summary-item"><div class="val">{lp.get('orphan_pages', {}).get('count', 0)}</div><div class="lbl">Orphan Pages</div></div>
-                <div class="summary-item"><div class="val">{lp.get('dead_end_pages', {}).get('count', 0)}</div><div class="lbl">Dead Ends</div></div>
+                <div class="summary-item"><div class="val">{_h(lp.get('pages_crawled', '?'))}</div><div class="lbl">Pages Crawled</div></div>
+                <div class="summary-item"><div class="val">{_h(lp.get('avg_internal_links_per_page', '?'))}</div><div class="lbl">Avg Links/Page</div></div>
+                <div class="summary-item"><div class="val">{_h(lp.get('orphan_pages', {}).get('count', 0))}</div><div class="lbl">Orphan Pages</div></div>
+                <div class="summary-item"><div class="val">{_h(lp.get('dead_end_pages', {}).get('count', 0))}</div><div class="lbl">Dead Ends</div></div>
             </div>
             {render_recommendations(lp)}
         </div>
@@ -1624,14 +1696,14 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
 
     <!-- Hreflang -->
     <div class="section" id="section-hreflang">
-        <div class="section-header" onclick="toggleSection('hreflang')">
-            <h2>🌍 Hreflang / International SEO <span class="badge {"pass" if hf.get('hreflang_tags_found', 0) > 0 else "info"}">{hf.get('hreflang_tags_found', 0)} tags</span></h2>
+        <div class="section-header" data-toggle-section="hreflang">
+            <h2>🌍 Hreflang / International SEO <span class="badge {"pass" if hf.get('hreflang_tags_found', 0) > 0 else "info"}">{_h(hf.get('hreflang_tags_found', 0))} tags</span></h2>
             <span class="chevron" id="chevron-hreflang">▼</span>
         </div>
         <div class="section-body" id="body-hreflang">
             <div class="summary-row">
-                <div class="summary-item"><div class="val">{hf.get('implementation_method', 'none')}</div><div class="lbl">Method</div></div>
-                <div class="summary-item"><div class="val">{hf.get('hreflang_tags_found', 0)}</div><div class="lbl">Tags Found</div></div>
+                <div class="summary-item"><div class="val">{_h(hf.get('implementation_method', 'none'))}</div><div class="lbl">Method</div></div>
+                <div class="summary-item"><div class="val">{_h(hf.get('hreflang_tags_found', 0))}</div><div class="lbl">Tags Found</div></div>
             </div>
             {'<p style="color:var(--text-muted);margin-top:12px">No hreflang tags found — this is expected for single-language sites.</p>' if hf.get('hreflang_tags_found', 0) == 0 else render_recommendations(hf)}
         </div>
@@ -1639,13 +1711,13 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
 
     <!-- Duplicate Content -->
     <div class="section" id="section-duplicate_content">
-        <div class="section-header" onclick="toggleSection('duplicate_content')">
+        <div class="section-header" data-toggle-section="duplicate_content">
             <h2>📋 Content Uniqueness <span class="badge {"pass" if len(dc.get('near_duplicates', [])) == 0 else "warning"}">{len(dc.get('near_duplicates', []))} dupes / {len(dc.get('thin_pages', []))} thin</span></h2>
             <span class="chevron" id="chevron-duplicate_content">▼</span>
         </div>
         <div class="section-body" id="body-duplicate_content">
             <div class="summary-row">
-                <div class="summary-item"><div class="val">{dc.get('pages_analyzed', '?')}</div><div class="lbl">Pages Analyzed</div></div>
+                <div class="summary-item"><div class="val">{_h(dc.get('pages_analyzed', '?'))}</div><div class="lbl">Pages Analyzed</div></div>
                 <div class="summary-item"><div class="val">{len(dc.get('near_duplicates', []))}</div><div class="lbl">Near Duplicates</div></div>
                 <div class="summary-item"><div class="val">{len(dc.get('thin_pages', []))}</div><div class="lbl">Thin Pages</div></div>
             </div>
@@ -1655,7 +1727,7 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
 
     <!-- Recommendations Summary -->
     <div class="section" id="section-recs">
-        <div class="section-header" onclick="toggleSection('recs')">
+        <div class="section-header" data-toggle-section="recs">
             <h2>💡 All Recommendations</h2>
             <span class="chevron" id="chevron-recs">▼</span>
         </div>
@@ -1670,41 +1742,7 @@ tr:hover td {{ background: rgba(99,102,241,0.03); }}
     <p>Generated by SEO Skill · {datetime.fromisoformat(timestamp).strftime("%Y-%m-%d %H:%M")}</p>
 </div>
 
-<script>
-function toggleSection(id) {{
-    const body = document.getElementById('body-' + id);
-    const chevron = document.getElementById('chevron-' + id);
-    body.classList.toggle('open');
-    chevron.classList.toggle('open');
-}}
-function scrollToSection(id) {{
-    const el = document.getElementById('section-' + id);
-    if (el) {{
-        el.scrollIntoView({{ behavior: 'smooth', block: 'start' }});
-        // Auto-open
-        const body = document.getElementById('body-' + id);
-        const chevron = document.getElementById('chevron-' + id);
-        if (!body.classList.contains('open')) {{
-            body.classList.add('open');
-            chevron.classList.add('open');
-        }}
-    }}
-}}
-function toggleTheme() {{
-    const html = document.documentElement;
-    const btn = document.querySelector('.theme-toggle');
-    if (html.getAttribute('data-theme') === 'light') {{
-        html.removeAttribute('data-theme');
-        btn.textContent = '🌙';
-    }} else {{
-        html.setAttribute('data-theme', 'light');
-        btn.textContent = '☀️';
-    }}
-}}
-// Auto-open issues section
-document.getElementById('body-issues').classList.add('open');
-document.getElementById('chevron-issues').classList.add('open');
-</script>
+<script>{REPORT_SCRIPT}</script>
 
 </body>
 </html>'''

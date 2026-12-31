@@ -14,6 +14,13 @@ import sys
 from urllib.parse import urlparse
 
 try:
+    from lib.browser_guard import guarded_browser, guarded_context
+    from lib.safe_http import assert_safe_url
+except ImportError:
+    from scripts.lib.browser_guard import guarded_browser, guarded_context
+    from scripts.lib.safe_http import assert_safe_url
+
+try:
     from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
 except ImportError:
     sync_playwright = None
@@ -67,9 +74,9 @@ def capture_screenshot(
     vp = VIEWPORTS[viewport]
 
     try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            context = browser.new_context(
+        url = assert_safe_url(url)
+        with sync_playwright() as p, guarded_browser(p) as browser:
+            context = guarded_context(browser,
                 viewport={"width": vp["width"], "height": vp["height"]},
                 device_scale_factor=2 if viewport == "mobile" else 1,
             )
@@ -85,7 +92,6 @@ def capture_screenshot(
             page.screenshot(path=output_path, full_page=full_page)
 
             result["success"] = True
-            browser.close()
 
     except PlaywrightTimeout:
         result["error"] = f"Page load timed out after {timeout}ms"

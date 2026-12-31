@@ -25,8 +25,10 @@ except ImportError:
 
 try:
     from lib.safe_http import safe_get
+    from lib.text_analysis import english_metrics_available, html_language, segmented_word_count_reliable, sentence_tokens, unicode_words
 except ImportError:
     from scripts.lib.safe_http import safe_get
+    from scripts.lib.text_analysis import english_metrics_available, html_language, segmented_word_count_reliable, sentence_tokens, unicode_words
 
 
 PARAGRAPH_BLOCK_TAGS = ("p", "li", "blockquote")
@@ -86,8 +88,7 @@ def extract_text(html: str) -> str:
 
 def split_sentences(text: str) -> list:
     """Split text into sentences while preserving punctuation."""
-    chunks = re.split(r'(?<=[.!?])\s+', text.strip())
-    return [c.strip() for c in chunks if c.strip()]
+    return sentence_tokens(text)
 
 
 def suggest_sentence_rewrite(sentence: str) -> str:
@@ -161,7 +162,7 @@ def is_navigation_noise(sentence: str) -> bool:
     return False
 
 
-def analyze_readability(text: str) -> dict:
+def analyze_readability(text: str, language: str | None = None) -> dict:
     """
     Analyze text readability.
 
@@ -172,16 +173,18 @@ def analyze_readability(text: str) -> dict:
         "word_count": 0,
         "sentence_count": 0,
         "paragraph_count": 0,
-        "syllable_count": 0,
+        "syllable_count": None,
         "avg_sentence_length": 0,
         "avg_paragraph_length": 0,
-        "avg_syllables_per_word": 0,
-        "flesch_reading_ease": 0,
-        "flesch_kincaid_grade": 0,
-        "reading_level": "",
-        "estimated_reading_time_min": 0,
-        "complex_words": 0,
-        "complex_word_pct": 0,
+        "avg_syllables_per_word": None,
+        "flesch_reading_ease": None,
+        "flesch_kincaid_grade": None,
+        "reading_level": "N/A (no readable words)",
+        "estimated_reading_time_min": None,
+        "complex_words": None,
+        "complex_word_pct": None,
+        "language": language,
+        "word_count_reliable": segmented_word_count_reliable(text),
         "issues": [],
         "recommendations": [],
         "sentence_rewrites": [],
@@ -195,20 +198,22 @@ def analyze_readability(text: str) -> dict:
     paragraphs = [p.strip() for p in re.split(r'\n\s*\n', text) if p.strip()]
     result["paragraph_count"] = len(paragraphs)
 
-    # Split into sentences
-    raw_sentences = split_sentences(text)
-    sentences = [
-        s.strip() for s in raw_sentences
-        if s.strip() and len(re.findall(r"\b[a-zA-Z]+\b", s)) >= 4
-    ]
-    result["sentence_count"] = max(1, len(sentences))
-
-    # Count words
-    words = re.findall(r'\b[a-zA-Z]+\b', text)
+    # Count words and sentences independently of the English score.
+    sentences = split_sentences(text)
+    words = unicode_words(text)
+    result["sentence_count"] = len(sentences)
     result["word_count"] = len(words)
-
     if not words:
         result["issues"].append("🔴 No words found in content")
+        return result
+
+    result["avg_sentence_length"] = round(len(words) / max(1, len(sentences)), 1)
+    result["avg_paragraph_length"] = round(len(sentences) / max(1, len(paragraphs)), 1)
+    if not english_metrics_available(words, language):
+        result["reading_level"] = "N/A (English-only metric)"
+        result["issues"].append("ℹ️ Flesch and English rewrite recommendations are unavailable for this language or unverified-language text.")
+        if not result["word_count_reliable"]:
+            result["issues"].append("ℹ️ Word segmentation unavailable; token count is approximate.")
         return result
 
     # Count syllables
@@ -285,7 +290,7 @@ def analyze_readability(text: str) -> dict:
     # Build concrete rewrite candidates for long sentences
     long_sentences = []
     for s in sentences:
-        wc = len(re.findall(r"\b[a-zA-Z]+\b", s))
+        wc = len(unicode_words(s))
         if wc > 25:
             long_sentences.append((wc, s))
 
@@ -311,8 +316,7 @@ def analyze_readability(text: str) -> dict:
                 "suggested": (
                     "Use a 2-3 sentence hero: who you help, what users can do here, and "
                     "where to start. Example: \"Learn practical ethical hacking with "
-                    "step-by-step guides. Start with Wi-Fi security, Active Directory, or "
-                    "malware analysis using the tracks below.\""
+                    "step-by-step guides. Choose a topic using the categories below.\""
                 ),
                 "current_word_count": "template",
                 "target_word_count": "40-60 total (split into 2-3 sentences)",
@@ -342,10 +346,12 @@ def main():
     parser.add_argument("file", nargs="?", help="HTML or text file to analyze")
     parser.add_argument("--url", "-u", help="Analyze content fetched from URL")
     parser.add_argument("--text", "-t", help="Analyze text directly")
+    parser.add_argument("--language", help="Language tag (e.g. en, he); overrides HTML lang when supplied")
     parser.add_argument("--json", "-j", action="store_true", help="Output as JSON")
 
     args = parser.parse_args()
 
+    content = ""
     if args.text:
         text = args.text
     elif args.url:
@@ -375,7 +381,10 @@ def main():
         parser.error("Provide a file, --text, or pipe content via stdin")
         return
 
-    result = analyze_readability(text)
+    language = args.language
+    if not language and HAS_BS4 and "<html" in content.lower():
+        language = html_language(BeautifulSoup(content, "html.parser"))
+    result = analyze_readability(text, language)
 
     if args.json:
         print(json.dumps(result, indent=2))
@@ -385,13 +394,18 @@ def main():
     print("=" * 50)
     print(f"Words: {result['word_count']} | Sentences: {result['sentence_count']} | "
           f"Paragraphs: {result['paragraph_count']}")
-    print(f"Reading Time: ~{result['estimated_reading_time_min']} min")
+    reading_time = result["estimated_reading_time_min"]
+    print(f"Reading Time: ~{reading_time} min" if reading_time is not None else "Reading Time: N/A")
     print()
-    print(f"Flesch Reading Ease: {result['flesch_reading_ease']}/100 — {result['reading_level']}")
-    print(f"Flesch-Kincaid Grade: {result['flesch_kincaid_grade']}")
+    fre, fkgl = result["flesch_reading_ease"], result["flesch_kincaid_grade"]
+    print(f"Flesch Reading Ease: {fre}/100 — {result['reading_level']}" if fre is not None else f"Flesch Reading Ease: {result['reading_level']}")
+    print(f"Flesch-Kincaid Grade: {fkgl if fkgl is not None else 'N/A'}")
     print(f"Avg Sentence Length: {result['avg_sentence_length']} words (target: 15-20)")
     print(f"Avg Paragraph Length: {result['avg_paragraph_length']} sentences (target: 2-4)")
-    print(f"Complex Words (3+ syllables): {result['complex_words']} ({result['complex_word_pct']}%)")
+    if result["complex_words"] is not None:
+        print(f"Complex Words (3+ syllables): {result['complex_words']} ({result['complex_word_pct']}%)")
+    else:
+        print("Complex Words (3+ syllables): N/A")
 
     if result["issues"]:
         print(f"\nIssues:")

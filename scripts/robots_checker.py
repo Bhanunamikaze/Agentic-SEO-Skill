@@ -11,18 +11,7 @@ import argparse
 import json
 import sys
 from urllib.parse import urljoin, urlparse
-
-try:
-    import requests
-except ImportError:
-    print("Error: requests library required. Install with: pip install requests")
-    sys.exit(1)
-
-try:
-    from lib.safe_http import default_headers, safe_get
-except ImportError:
-    from scripts.lib.safe_http import default_headers, safe_get
-
+from seo_common import fetch_robots, parse_robots_txt, robots_allowed, robots_rules_for_agent
 
 # AI crawlers to check for explicit management
 AI_CRAWLERS = [
@@ -70,101 +59,68 @@ def fetch_robots_txt(url: str, timeout: int = 15) -> dict:
         "error": None,
     }
 
-    try:
-        resp = safe_get(robots_url, timeout=timeout, headers=default_headers())
-        result["status"] = resp.status_code
+    fetched = fetch_robots(url, timeout=timeout)
+    result["status"] = fetched["fetch"].get("status")
+    result["raw"] = fetched["fetch"].get("text") or None
+    result["access"] = fetched["access"]
 
-        if resp.status_code == 404:
-            result["issues"].append("🔴 No robots.txt found — all crawlers allowed by default")
-            # Still check AI crawlers
-            for crawler in AI_CRAWLERS:
-                result["ai_crawler_status"][crawler] = "allowed (no robots.txt)"
-            return result
-
-        if resp.status_code != 200:
-            result["error"] = f"HTTP {resp.status_code}"
-            return result
-
-        result["raw"] = resp.text
-        _parse_robots(resp.text, result)
-
-    except requests.exceptions.RequestException as e:
-        result["error"] = str(e)
+    if fetched["access"] == "unreachable":
+        result["error"] = fetched["fetch"].get("error") or f"HTTP {result['status']}"
+        result["issues"].append("⚠️ robots.txt unreachable; do not treat crawler access as verified")
+        for crawler in AI_CRAWLERS:
+            result["ai_crawler_status"][crawler] = "unknown (robots.txt unreachable)"
+    elif fetched["access"] == "unavailable":
+        result["issues"].append("⚠️ robots.txt unavailable — no readable policy")
+        for crawler in AI_CRAWLERS:
+            result["ai_crawler_status"][crawler] = (
+                "allowed (no robots.txt)" if result["status"] == 404 else
+                "allowed (no readable policy)"
+            )
+    else:
+        _parse_robots(result["raw"] or "", result)
 
     return result
 
 
 def _parse_robots(content: str, result: dict):
     """Parse robots.txt content into structured data."""
-    current_agents = []
-
-    for line in content.splitlines():
-        line = line.strip()
-
-        # Skip comments and empty lines
-        if not line or line.startswith("#"):
-            continue
-
-        # Split on first colon
-        if ":" not in line:
-            continue
-
-        directive, _, value = line.partition(":")
-        directive = directive.strip().lower()
-        value = value.strip()
-
-        if directive == "user-agent":
-            current_agents = [value]
-            if value not in result["user_agents"]:
-                result["user_agents"][value] = {"allow": [], "disallow": []}
-
-        elif directive == "disallow" and current_agents:
-            for agent in current_agents:
-                if agent not in result["user_agents"]:
-                    result["user_agents"][agent] = {"allow": [], "disallow": []}
-                if value:
-                    result["user_agents"][agent]["disallow"].append(value)
-
-        elif directive == "allow" and current_agents:
-            for agent in current_agents:
-                if agent not in result["user_agents"]:
-                    result["user_agents"][agent] = {"allow": [], "disallow": []}
-                result["user_agents"][agent]["allow"].append(value)
-
-        elif directive == "sitemap":
-            result["sitemaps"].append(value)
-
-        elif directive == "crawl-delay" and current_agents:
-            for agent in current_agents:
-                try:
-                    result["crawl_delays"][agent] = float(value)
-                except ValueError:
-                    pass
-
-    # Analyze AI crawler management
-    managed_agents = set(result["user_agents"].keys())
+    parsed = parse_robots_txt(content)
+    # Preserve the first observed spelling for report display, while merging
+    # every case-insensitively matching group for its actual policy.
+    display_names = {}
+    for group in parsed["groups"]:
+        for name in group.get("agent_names", group["agents"]):
+            display_names.setdefault(name.lower(), name)
+    result["user_agents"] = {}
+    for token, name in display_names.items():
+        rules, _ = robots_rules_for_agent(parsed, token)
+        result["user_agents"][name] = {
+            "allow": [pattern for directive, pattern in rules if directive == "allow" and pattern],
+            "disallow": [pattern for directive, pattern in rules if directive == "disallow" and pattern],
+        }
+    result["sitemaps"] = parsed["sitemaps"]
+    result["crawl_delays"] = {display_names.get(token, token): delay for token, delay in parsed["crawl_delays"].items()}
 
     for crawler in AI_CRAWLERS:
-        if crawler in managed_agents:
-            rules = result["user_agents"][crawler]
-            if rules["disallow"] and "/" in rules["disallow"]:
-                result["ai_crawler_status"][crawler] = "fully blocked"
-            elif rules["disallow"]:
-                result["ai_crawler_status"][crawler] = f"partially blocked ({len(rules['disallow'])} paths)"
-            elif rules["allow"]:
-                result["ai_crawler_status"][crawler] = "explicitly allowed"
-            else:
-                result["ai_crawler_status"][crawler] = "declared but no rules"
+        rules, source = robots_rules_for_agent(parsed, crawler)
+        # Use root rather than robots.txt, which RFC 9309 implicitly allows.
+        root_url = urljoin(result.get("url", "https://example.com/"), "/")
+        allowed_root, _ = robots_allowed(parsed, root_url, crawler)
+        disallows = [pattern for directive, pattern in rules if directive == "disallow" and pattern]
+        allows = [pattern for directive, pattern in rules if directive == "allow" and pattern]
+        if not allowed_root and "/" in disallows and not allows:
+            status = "fully blocked" if source == "explicit" else "blocked by wildcard (*)"
+        elif disallows:
+            status = f"disallow rules configured ({len(disallows)} patterns; root {'allowed' if allowed_root else 'blocked'})"
+            if source == "wildcard":
+                status += " (inherits * rules)"
+        elif source == "explicit":
+            status = "explicitly allowed" if allows else "declared but no rules"
+        elif source == "wildcard":
+            status = "not managed (inherits * rules)"
         else:
-            # Check wildcard rules
-            if "*" in managed_agents:
-                wildcard = result["user_agents"]["*"]
-                if wildcard["disallow"] and "/" in wildcard["disallow"]:
-                    result["ai_crawler_status"][crawler] = "blocked by wildcard (*)"
-                else:
-                    result["ai_crawler_status"][crawler] = "not managed (inherits * rules)"
-            else:
-                result["ai_crawler_status"][crawler] = "not managed (allowed by default)"
+            status = "not managed (allowed by default)"
+        result["ai_crawler_status"][crawler] = status
 
     # Generate issues
     unmanaged = [c for c, s in result["ai_crawler_status"].items()

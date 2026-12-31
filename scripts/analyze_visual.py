@@ -7,11 +7,15 @@ Usage:
 """
 
 import argparse
-import ipaddress
 import json
-import socket
 import sys
-from urllib.parse import urlparse
+
+try:
+    from lib.browser_guard import guarded_browser, guarded_context
+    from lib.safe_http import assert_safe_url
+except ImportError:
+    from scripts.lib.browser_guard import guarded_browser, guarded_context
+    from scripts.lib.safe_http import assert_safe_url
 
 try:
     from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
@@ -58,23 +62,12 @@ def analyze_visual(url: str, timeout: int = 30000) -> dict:
         result["error"] = "playwright required. Install with: pip install playwright && playwright install chromium"
         return result
 
-    # SSRF prevention: block private/internal IPs
     try:
-        parsed = urlparse(url)
-        resolved_ip = socket.gethostbyname(parsed.hostname)
-        ip = ipaddress.ip_address(resolved_ip)
-        if ip.is_private or ip.is_loopback or ip.is_reserved:
-            result["error"] = f"Blocked: URL resolves to private/internal IP ({resolved_ip})"
-            return result
-    except (socket.gaierror, ValueError):
-        pass
-
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
+        url = assert_safe_url(url)
+        with sync_playwright() as p, guarded_browser(p) as browser:
 
             # Desktop analysis
-            desktop = browser.new_context(viewport={"width": 1920, "height": 1080})
+            desktop = guarded_context(browser, viewport={"width": 1920, "height": 1080})
             page = desktop.new_page()
             page.goto(url, wait_until="networkidle", timeout=timeout)
 
@@ -128,7 +121,7 @@ def analyze_visual(url: str, timeout: int = 30000) -> dict:
             desktop.close()
 
             # Mobile analysis
-            mobile = browser.new_context(viewport={"width": 375, "height": 812})
+            mobile = guarded_context(browser, viewport={"width": 375, "height": 812})
             page = mobile.new_page()
             page.goto(url, wait_until="networkidle", timeout=timeout)
 
@@ -153,7 +146,6 @@ def analyze_visual(url: str, timeout: int = 30000) -> dict:
             result["fonts"]["readable"] = base_font_size >= 16
 
             mobile.close()
-            browser.close()
 
     except PlaywrightTimeout:
         result["error"] = f"Page load timed out after {timeout}ms"

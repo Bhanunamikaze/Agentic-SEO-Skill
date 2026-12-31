@@ -2,11 +2,11 @@
 
 This page mirrors the README installation detail, but keeps it organized by target and workflow.
 
-Current release package: `v3.0.0`
+Example existing release package: `v3.0.1`
 
 Release page:
 
-https://github.com/Bhanunamikaze/Agentic-SEO-Skill/releases/tag/v3.0.0
+https://github.com/Bhanunamikaze/Agentic-SEO-Skill/releases/tag/v3.0.1
 
 ## IDE Targets
 
@@ -29,90 +29,29 @@ The installer writes the skill in each IDE's native format.
 
 ## Quick Install From Release
 
-Use `--online` for normal installs. With no `--target`, online mode installs to every supported target.
+Download the standalone installer from a reviewed commit and inspect it before execution. Online installs use the latest packaged release unless an exact release tag is specified. No mutable source archive or branch fallback is used.
 
 ### Linux and macOS
 
-Install every target:
-
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/main/install.sh | bash -s -- --online
+REF=REVIEWED_COMMIT   # Replace with the full reviewed Git commit SHA.
+curl --fail --location --remote-name "https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/${REF}/install.sh"
+less install.sh
+bash install.sh --online --ref v3.0.1 --target codex
 ```
 
-Claude only:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/main/install.sh | bash -s -- --online --target claude
-```
-
-Codex only:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/main/install.sh | bash -s -- --online --target codex
-```
-
-User-wide Claude plus Codex:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/main/install.sh | bash -s -- --online --target global
-```
-
-All project-local targets:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/main/install.sh | bash -s -- --online --target project --project-dir /path/to/your/project
-```
-
-Everything, including global and project-local targets:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/main/install.sh | bash -s -- --online --target all --project-dir /path/to/your/project
-```
-
-Pin a specific release tag:
-
-```bash
-curl -fsSLO https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/main/install.sh
-bash install.sh --online --ref v3.0.0 --target codex --force
-```
+Other targets: `claude`, `global`, `project`, `all`. With no `--target`, online mode installs to every supported target. It implies `--force`; select a target if you do not intend to replace existing skills everywhere.
 
 ### Windows PowerShell
 
-Download the installer:
-
 ```powershell
-iwr https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/main/install.ps1 -OutFile install.ps1
+$ref = 'REVIEWED_COMMIT'
+Invoke-WebRequest "https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/$ref/install.ps1" -OutFile install.ps1
+notepad install.ps1
+powershell -File .\install.ps1 --online --ref v3.0.1 --target codex
 ```
 
-Install every target:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 --online
-```
-
-Claude only:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 --online --target claude
-```
-
-Codex only:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 --online --target codex
-```
-
-Everything for a project:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 --online --target all --project-dir C:\path\to\your\project
-```
-
-Pin a release tag:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 --online --ref v3.0.0 --target codex --force
-```
+Each packaged release is verified before any skill target is touched. New releases publish SHA256SUMS; existing releases may instead carry a GitHub release asset SHA-256 digest. Both sources must agree when both exist. If neither provides a checksum, use an independently verified `--sha256 <digest>` or a reviewed local checkout, not an unverified automatic fallback. Archive entries are bounded, inspected and extracted only into a new directory, with links and unsafe paths rejected.
 
 ## Install From Source
 
@@ -189,22 +128,12 @@ Every target:
 bash install.sh --target all --project-dir /path/to/your/project
 ```
 
-## Safer Remote Install
+## Pinned Remote Source
 
-If you want to inspect the installer before running it:
+Explicit remote source installation requires an HTTPS repository URL and reviewed full Git commit SHA. Alternatively clone manually, inspect, and use `--repo-path`. Running a standalone installer without `--online` or a source checkout now fails closed rather than cloning a mutable branch.
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/main/install.sh
-less install.sh
-bash install.sh --online --target codex
-```
-
-PowerShell equivalent:
-
-```powershell
-iwr https://raw.githubusercontent.com/Bhanunamikaze/Agentic-SEO-Skill/main/install.ps1 -OutFile install.ps1
-notepad install.ps1
-powershell -ExecutionPolicy Bypass -File .\install.ps1 --online --target codex
+bash install.sh --source remote --ref REVIEWED_COMMIT --target codex
 ```
 
 ## Installer Flags
@@ -214,8 +143,9 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 --online --target codex
 | `--target <name>` | `claude` | Pick one target. With `--online` and no target, defaults to `all`. |
 | `--project-dir <path>` | current directory | Destination project for project-local targets. |
 | `--skill-name <name>` | `seo` | Override the installed skill folder name for skill-directory targets. |
-| `--online` | off | Fetch the release/archive payload from GitHub instead of using the local tree. |
-| `--ref <branch-or-tag>` | `main` | Branch or tag to use in online mode. Use release tags for stable installs. |
+| `--online` | off | Fetch and SHA-256-verify the packaged GitHub release. |
+| `--ref <release-tag\|commit-sha>` | latest release for online | Exact release tag for online mode; full 40-character Git SHA for explicit remote source. |
+| `--sha256 <digest>` | — | Optional independently verified SHA-256 for the online archive. |
 | `--repo-url <url>` | upstream repo | Override the remote source repository. |
 | `--source <auto|local|remote>` | `auto` | Force source resolution mode. |
 | `--repo-path <path>` | empty | Use a specific local checkout as the install source. |

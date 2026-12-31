@@ -14,6 +14,13 @@ except ImportError:
     from scripts.seo_common import load_html, parse_html
 
 try:
+    from lib.browser_guard import guarded_browser, guarded_context, successful_http_fetch
+    from lib.safe_http import assert_safe_url
+except ImportError:
+    from scripts.lib.browser_guard import guarded_browser, guarded_context, successful_http_fetch
+    from scripts.lib.safe_http import assert_safe_url
+
+try:
     from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
 except ImportError:  # pragma: no cover - optional dependency
     sync_playwright = None
@@ -68,9 +75,9 @@ def _rendered_checks(url: str, timeout_ms: int) -> dict:
         return {"available": False, "error": "playwright is not installed"}
 
     try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page(viewport={"width": 390, "height": 844}, device_scale_factor=2)
+        url = assert_safe_url(url)
+        with sync_playwright() as p, guarded_browser(p) as browser:
+            page = guarded_context(browser, viewport={"width": 390, "height": 844}, device_scale_factor=2).new_page()
             page.goto(url, wait_until="networkidle", timeout=timeout_ms)
             metrics = page.evaluate(
                 """() => {
@@ -95,7 +102,6 @@ def _rendered_checks(url: str, timeout_ms: int) -> dict:
                     };
                 }"""
             )
-            browser.close()
             return {"available": True, **metrics}
     except PlaywrightTimeout:
         return {"available": True, "error": f"render timed out after {timeout_ms}ms"}
@@ -107,7 +113,10 @@ def check_mobile_render(source: str, render: bool = False, timeout: int = 15) ->
     report = _static_checks(source, timeout=timeout)
     is_url = bool(re.match(r"^https?://", source, re.I))
     if render and is_url:
-        rendered = _rendered_checks(source, timeout * 1000)
+        if successful_http_fetch(report["fetch"]):
+            rendered = _rendered_checks(report["url"], timeout * 1000)
+        else:
+            rendered = {"available": False, "error": "rendering skipped after failed or blocked raw HTTP fetch"}
         report["rendered"] = rendered
         if rendered.get("horizontalScroll"):
             report["issues"].append({

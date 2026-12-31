@@ -10,6 +10,13 @@ import sys
 from pathlib import Path
 
 try:
+    from lib.browser_guard import guarded_browser, guarded_context
+    from lib.safe_http import assert_safe_url
+except ImportError:
+    from scripts.lib.browser_guard import guarded_browser, guarded_context
+    from scripts.lib.safe_http import assert_safe_url
+
+try:
     from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
 except ImportError:  # pragma: no cover - optional dependency
     sync_playwright = None
@@ -103,12 +110,11 @@ def capture_url(url: str, output_dir: Path, viewport: str, timeout_ms: int, full
     output_dir.mkdir(parents=True, exist_ok=True)
     output = output_dir / f"{viewport}.png"
     try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page(viewport=VIEWPORTS[viewport])
+        url = assert_safe_url(url)
+        with sync_playwright() as p, guarded_browser(p) as browser:
+            page = guarded_context(browser, viewport=VIEWPORTS[viewport]).new_page()
             page.goto(url, wait_until="networkidle", timeout=timeout_ms)
             page.screenshot(path=str(output), full_page=full_page)
-            browser.close()
         return {"success": True, "url": url, "viewport": viewport, "output": str(output), **file_fingerprint(output)}
     except PlaywrightTimeout:
         return {"success": False, "url": url, "viewport": viewport, "error": f"render timed out after {timeout_ms}ms"}

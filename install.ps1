@@ -4,7 +4,8 @@ $ErrorActionPreference = 'Stop'
 
 $REPO_URL        = if ($env:REPO_URL) { $env:REPO_URL } else { 'https://github.com/Bhanunamikaze/Agentic-SEO-Skill.git' }
 $GITHUB_REPO     = if ($env:GITHUB_REPO) { $env:GITHUB_REPO } else { 'Bhanunamikaze/Agentic-SEO-Skill' }
-$GITHUB_REF      = if ($env:GITHUB_REF)  { $env:GITHUB_REF }  else { 'main' }
+$GITHUB_REF      = if ($env:GITHUB_REF)  { $env:GITHUB_REF }  else { '' }
+$EXPECTED_SHA256 = ''
 $SKILL_NAME      = 'seo'
 $TARGET          = 'claude'
 $TARGET_EXPLICIT = $false
@@ -110,7 +111,8 @@ Options:
   --repo-path <path>           Use a specific local checkout as the install source
   --online                     Fetch latest release zip from GitHub instead of cloning.
                                When no --target is supplied, defaults to --target all.
-  --ref <branch-or-tag>        Branch / tag to fetch in --online mode (default: main)
+  --ref <release-tag|commit>   Exact release tag for --online; full Git SHA for --source remote.
+  --sha256 <hex>              Independently obtained SHA-256 for the chosen online package.
   --install-deps               Install Python dependencies (requests, beautifulsoup4)
   --install-playwright         Also install Playwright + Chromium
   --force                      Overwrite an existing installed skill
@@ -123,7 +125,7 @@ Examples:
   pwsh ./install.ps1 --target cursor  --project-dir C:\path\to\your\project
   pwsh ./install.ps1 --target all     --project-dir C:\path\to\your\project
   pwsh ./install.ps1 --online
-  pwsh ./install.ps1 --online --ref develop
+  pwsh ./install.ps1 --online --ref v3.0.1
 '@ | Write-Host
 }
 
@@ -560,6 +562,10 @@ while ($idx -lt $args.Count) {
             if (($idx + 1) -ge $args.Count) { throw 'Error: missing value for --ref' }
             $GITHUB_REF = $args[$idx + 1]; $idx += 2; continue
         }
+        '--sha256' {
+            if (($idx + 1) -ge $args.Count) { throw 'Error: missing value for --sha256' }
+            $EXPECTED_SHA256 = $args[$idx + 1]; $idx += 2; continue
+        }
         '--install-deps'       { $INSTALL_DEPS = $true; $idx += 1; continue }
         '--install-playwright' { $INSTALL_PLAYWRIGHT = $true; $INSTALL_DEPS = $true; $idx += 1; continue }
         '--online'             { $ONLINE_MODE = $true; $FORCE = $true; $idx += 1; continue }
@@ -588,133 +594,402 @@ $SCRIPT_DIR  = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $SRC_DIR     = ''
 $SHOULD_CLONE = $false
 
+# This helper is embedded so a reviewed standalone installer needs no mutable
+# secondary script download. Keep it byte-identical to release_tools/install_payload.py.
+$payloadHelper = @'
+"""Stdlib-only installer payload verifier. Embedded identically in both installers."""
+import hashlib
+import hmac
+import io
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+import tarfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import unicodedata
+import zipfile
+from pathlib import Path
+
+MAX_PACKAGE = 64 * 1024 * 1024
+MAX_EXPANDED = 128 * 1024 * 1024
+MAX_FILE = 32 * 1024 * 1024
+MAX_MEMBERS = 4000
+DIGEST = re.compile(r"[0-9a-fA-F]{64}\Z")
+REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}\Z")
+HOSTS = {"api.github.com", "github.com", "release-assets.githubusercontent.com",
+         "objects.githubusercontent.com", "github-releases.githubusercontent.com"}
+REQUIRED = ("SKILL.md", "scripts", "resources")
+BAD_WINDOWS_NAMES = {"CON", "PRN", "AUX", "NUL"} | {
+    f"{prefix}{i}" for prefix in ("COM", "LPT") for i in range(1, 10)
+} | {"COM\u00b9", "COM\u00b2", "COM\u00b3", "LPT\u00b9", "LPT\u00b2", "LPT\u00b3"}
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def valid_url(url):
+    p = urllib.parse.urlsplit(url)
+    if (p.scheme != "https" or p.hostname not in HOSTS or p.username is not None
+            or p.password is not None or p.port not in (None, 443)):
+        raise ValueError("Unexpected download origin")
+
+
+class SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        valid_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch(url, limit):
+    valid_url(url)
+    opener = urllib.request.build_opener(SafeRedirect())
+    request = urllib.request.Request(url, headers={"User-Agent": "Agentic-SEO-Skill-Installer"})
+    with opener.open(request, timeout=30) as response:
+        valid_url(response.geturl())
+        data = response.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("Download exceeds size limit")
+    return data
+
+
+def asset_digest(asset):
+    raw = asset.get("digest")
+    if raw is None or raw == "":
+        return ""
+    if not isinstance(raw, str) or not raw.startswith("sha256:") or not DIGEST.fullmatch(raw[7:]):
+        raise ValueError("Invalid release asset digest")
+    return raw[7:].lower()
+
+
+def verify_digest(data, expected):
+    if not expected or not hmac.compare_digest(sha256(data), expected.lower()):
+        raise ValueError("SHA-256 checksum mismatch")
+
+
+def select_asset(release, name, repo, tag):
+    matches = [a for a in release.get("assets", []) if isinstance(a, dict) and a.get("name") == name]
+    if len(matches) > 1:
+        raise ValueError("Duplicate release asset")
+    if not matches:
+        return None
+    asset = matches[0]
+    expected = f"https://github.com/{repo}/releases/download/{tag}/{name}"
+    if asset.get("browser_download_url") != expected:
+        raise ValueError("Release asset URL does not match the requested repository, tag and filename")
+    return asset
+
+
+def parse_manifest(data, name):
+    matches = []
+    for line in data.decode("ascii").splitlines():
+        match = re.fullmatch(r"([0-9a-fA-F]{64}) [ *]([A-Za-z0-9_.-]+)", line)
+        if not match:
+            raise ValueError("Malformed SHA256SUMS")
+        if match[2] == name:
+            matches.append(match[1].lower())
+    if len(matches) != 1:
+        raise ValueError("SHA256SUMS lacks exactly one entry for the selected package")
+    return matches[0]
+
+
+def download_release(repo, ref, kind, expected="", get=fetch):
+    if not REPOSITORY.fullmatch(repo) or any(p in {".", ".."} for p in repo.split("/")):
+        raise ValueError("Invalid GitHub repository")
+    if ref and not TAG.fullmatch(ref):
+        raise ValueError("--ref requires an exact release tag (not a branch or arbitrary URL)")
+    if expected and not DIGEST.fullmatch(expected):
+        raise ValueError("--sha256 requires 64 hexadecimal digits")
+    if kind not in ("zip", "tar.gz"):
+        raise ValueError("Invalid archive type")
+    endpoint = ("releases/tags/" + urllib.parse.quote(ref, safe="")) if ref else "releases/latest"
+    release = json.loads(get(f"https://api.github.com/repos/{repo}/{endpoint}", 2 * 1024 * 1024))
+    tag = release.get("tag_name", "")
+    if not isinstance(tag, str) or not TAG.fullmatch(tag) or (ref and ref != tag) or release.get("draft"):
+        raise ValueError("Unexpected release identity")
+    name = f"{repo.split('/')[1]}-{tag}.{kind}"
+    asset = select_asset(release, name, repo, tag)
+    if not asset:
+        raise ValueError("No matching packaged release asset; use a reviewed local checkout instead")
+    digest = asset_digest(asset)
+    manifest_asset = select_asset(release, "SHA256SUMS", repo, tag)
+    manifest_hash = ""
+    if manifest_asset:
+        manifest_data = get(manifest_asset["browser_download_url"], 65536)
+        if asset_digest(manifest_asset):
+            verify_digest(manifest_data, asset_digest(manifest_asset))
+        manifest_hash = parse_manifest(manifest_data, name)
+    values = [x.lower() for x in (digest, manifest_hash, expected) if x]
+    if not values or len(set(values)) != 1:
+        raise ValueError("No verified checksum or conflicting release checksums; use --sha256 with an independently verified digest or a reviewed local checkout")
+    if not manifest_asset:
+        print("Legacy release: using GitHub's asset SHA-256 or your explicitly supplied checksum.", file=sys.stderr)
+    data = get(asset["browser_download_url"], MAX_PACKAGE)
+    size = asset.get("size")
+    if isinstance(size, int) and len(data) != size:
+        raise ValueError("Release asset size mismatch")
+    verify_digest(data, values[0])
+    print(f"Verified release {tag}: {name} (SHA-256 {values[0]})", file=sys.stderr)
+    return data
+
+
+def clean_parts(name):
+    # Validate using portable Windows/Linux filename rules before writing anything.
+    if not isinstance(name, str) or "\\" in name or name.startswith("/") or "\x00" in name:
+        raise ValueError("Unsafe archive member path")
+    name = name.rstrip("/")
+    while name.startswith("./"):
+        name = name[2:]
+    if name in ("", "."):
+        return ()
+    parts = tuple(name.split("/"))
+    for part in parts:
+        if (part in ("", ".", "..") or part.endswith((" ", "."))
+                or any(c in '<>:"|?*' or ord(c) < 32 or ord(c) == 127 for c in part)
+                or part.split(".")[0].upper() in BAD_WINDOWS_NAMES):
+            raise ValueError("Unsafe archive member path")
+    return parts
+
+
+def collect_members(archive, kind):
+    if kind == "zip":
+        source = archive.infolist()
+    else:
+        source = archive
+    members = []
+    total = 0
+    for count, item in enumerate(source):
+        if count >= MAX_MEMBERS:
+            raise ValueError("Archive has too many entries")
+        if kind == "zip":
+            # Reject Unix symlinks and other special modes; Windows reparse attribute too.
+            mode = item.external_attr >> 16
+            typ = stat.S_IFMT(mode)
+            is_dir = item.is_dir()
+            if typ not in (0, stat.S_IFDIR if is_dir else stat.S_IFREG) or item.external_attr & 0x400:
+                raise ValueError("Unsupported archive member type")
+            if item.flag_bits & 1:
+                raise ValueError("Encrypted archive member")
+            raw_name = item.orig_filename
+            size = item.file_size
+        else:
+            if not (item.isfile() or item.isdir()) or getattr(item, "sparse", None):
+                raise ValueError("Unsupported archive member type")
+            is_dir = item.isdir()
+            raw_name = item.name
+            size = item.size
+        path = clean_parts(raw_name)
+        if not path:
+            if not is_dir or size:
+                raise ValueError("Invalid archive root")
+            continue
+        if size < 0 or size > MAX_FILE or (is_dir and size):
+            raise ValueError("Archive member exceeds size limit")
+        total += size
+        if total > MAX_EXPANDED:
+            raise ValueError("Archive exceeds expansion limit")
+        members.append((path, is_dir, size, item))
+    return members
+
+
+def validated_entries(members):
+    # Accept legacy single wrapper directory and the current flat archive.
+    roots = {path[0] for path, *_ in members}
+    strip = 0 if "SKILL.md" in roots else 1
+    if strip and len(roots) != 1:
+        raise ValueError("Invalid release package root")
+    entries = []
+    seen = {}
+    explicit = set()
+    for path, is_dir, size, item in members:
+        path = path[strip:]
+        if not path:
+            if not is_dir:
+                raise ValueError("Invalid release wrapper")
+            continue
+        if any(part.startswith(".") or part in {"__pycache__", "tests", "tmp"} for part in path) or path[-1].endswith(".pyc") or path[-1] == "plan.md" or (path[-1].startswith("seo-report-") and path[-1].endswith(".html")):
+            raise ValueError("Unexpected hidden/generated file in release package")
+        if path[0] not in REQUIRED or (path[0] == "SKILL.md" and (len(path) != 1 or is_dir)):
+            raise ValueError("Release archive includes a path outside the runtime allowlist")
+        if path[0] in ("scripts", "resources") and len(path) == 1 and not is_dir:
+            raise ValueError("Required payload directory is not a directory")
+        # Case-insensitive duplicate and ancestor checks prevent Windows aliases.
+        for i in range(1, len(path) + 1):
+            prefix = path[:i]
+            key = tuple(unicodedata.normalize('NFC', p).casefold() for p in prefix)
+            desired_directory = i < len(path) or is_dir
+            if key in seen and seen[key] != (prefix, desired_directory):
+                raise ValueError("Archive path/type collision")
+            seen[key] = (prefix, desired_directory)
+        key = tuple(unicodedata.normalize('NFC', p).casefold() for p in path)
+        if key in explicit:
+            raise ValueError("Duplicate archive path")
+        explicit.add(key)
+        entries.append((path, is_dir, size, item))
+    if (("SKILL.md",), False) not in seen.values() or any(
+            ((name,), True) not in seen.values() for name in ("scripts", "resources")):
+        raise ValueError("Release archive does not contain a complete skill")
+    if any(not any(not is_dir and p[0] == name for p, is_dir, *_ in entries) for name in ("scripts", "resources")):
+        raise ValueError("Release archive contains an empty runtime directory")
+    return entries
+
+
+def validate_local(root):
+    root = Path(root)
+    def check(path, expected=None):
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise ValueError("Symbolic links/junctions are not supported in skill payloads")
+        if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            raise ValueError("Unsupported file type in skill payload")
+        if expected == "directory" and not stat.S_ISDIR(info.st_mode):
+            raise ValueError("Missing required payload directory")
+        if expected == "file" and not stat.S_ISREG(info.st_mode):
+            raise ValueError("Missing required payload file")
+        if expected != "root":
+            clean_parts(path.name)
+    check(root, "root")
+    check(root / "SKILL.md", "file")
+    for name in ("scripts", "resources"):
+        directory = root / name
+        check(directory, "directory")
+        for current, dirs, files in os.walk(directory, followlinks=False):
+            for child in dirs + files:
+                check(Path(current) / child)
+
+
+def safe_extract(data, kind, destination):
+    destination = Path(destination)
+    # Extraction is only into a new directory; manual extraction never brings in
+    # links or executes archive content, and uses exclusive file creation.
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("Extraction destination already exists")
+    if len(data) > MAX_PACKAGE:
+        raise ValueError("Archive exceeds size limit")
+    opener = zipfile.ZipFile(io.BytesIO(data)) if kind == "zip" else tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+    with opener as archive:
+        entries = validated_entries(collect_members(archive, kind))
+        destination.mkdir(mode=0o700)
+        try:
+            for path, is_dir, size, item in entries:
+                target = destination.joinpath(*path)
+                if is_dir:
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                source = archive.open(item) if kind == "zip" else archive.extractfile(item)
+                if source is None:
+                    raise ValueError("Cannot read archive member")
+                with source, target.open("xb") as output:
+                    remaining = size
+                    while remaining:
+                        chunk = source.read(min(remaining, 65536))
+                        if not chunk:
+                            raise ValueError("Truncated archive member")
+                        output.write(chunk)
+                        remaining -= len(chunk)
+                    if source.read(1):
+                        raise ValueError("Archive member exceeds declared size")
+                if os.name != "nt":
+                    # No setuid, setgid, sticky or executable bits from untrusted metadata.
+                    mode = item.external_attr >> 16 if kind == 'zip' else item.mode
+                    executable = path[0] == 'scripts' and target.suffix in ('.sh', '.py') and mode & 0o111
+                    target.chmod(0o755 if executable else 0o644)
+            validate_local(destination)
+        except BaseException:
+            shutil.rmtree(destination)
+            raise
+    return destination
+
+
+def main():
+    try:
+        mode = sys.argv[1]
+        if mode == "local":
+            validate_local(sys.argv[2])
+        elif mode == "name":
+            if len(clean_parts(sys.argv[2])) != 1:
+                raise ValueError("Invalid skill directory name")
+        elif mode == "online":
+            repo, ref, kind, checksum, destination = sys.argv[2:]
+            data = download_release(repo, '' if ref == '-' else ref, kind, '' if checksum == '-' else checksum)
+            print(safe_extract(data, kind, destination).resolve())
+        else:
+            raise ValueError("Invalid package verification mode")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, tarfile.TarError,
+            zipfile.BadZipFile, urllib.error.URLError) as exc:
+        print(f"Error: package verification failed ({exc})", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'@
+
+function Invoke-PackageHelper {
+    param([string[]] $Arguments)
+    $payloadHelper | & $PY.Command @($PY.PrefixArgs) -I - @Arguments
+    if ($LASTEXITCODE -ne 0) { throw 'Error: package verification failed; no target files modified' }
+}
 # ── Source resolution ─────────────────────────────────────────────────────────
 
-if ($ONLINE_MODE) {
-    $TEMP_DIR    = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString('N'))
-    $extractRoot = Join-Path $TEMP_DIR 'extracted'
-    New-Item -ItemType Directory -Path $extractRoot -Force | Out-Null
-    $zipPath     = Join-Path $TEMP_DIR 'package.zip'
-
-    # Resolve a download URL. Preference order:
-    #   1. Latest release asset listed by the GitHub API (any filename).
-    #   2. Source archive for the latest release tag.
-    #   3. Branch archive for $GITHUB_REF.
-    Write-Host "Fetching latest release info from $GITHUB_REPO..."
-    $downloadUrl = $null
-    $downloadDesc = $null
-    try {
-        $releaseInfo = Invoke-RestMethod `
-            -Uri "https://api.github.com/repos/$GITHUB_REPO/releases/latest" `
-            -ErrorAction Stop
-        $latestTag = $releaseInfo.tag_name
-        if (-not [string]::IsNullOrWhiteSpace($latestTag)) {
-            Write-Host "  Latest release: $latestTag"
-            # Expand-Archive only handles .zip — never pick a .tar.gz asset
-            # here even if one is listed first by the API.
-            $asset = $releaseInfo.assets |
-                Where-Object { $_.name -match '\.zip$' } |
-                Select-Object -First 1
-            if ($asset) {
-                $downloadUrl  = $asset.browser_download_url
-                $downloadDesc = "release asset: $($asset.name)"
-            }
-            else {
-                $downloadUrl  = "https://github.com/$GITHUB_REPO/archive/refs/tags/$latestTag.zip"
-                $downloadDesc = "source archive for tag $latestTag"
-            }
-        }
-    }
-    catch {
-        # API call failed — fall through to branch archive below.
-    }
-    if (-not $downloadUrl) {
-        $downloadUrl  = "https://github.com/$GITHUB_REPO/archive/refs/heads/$GITHUB_REF.zip"
-        $downloadDesc = "branch archive: $GITHUB_REF"
-    }
-    Write-Host "  Downloading $downloadDesc..."
-    Invoke-WebRequest -Uri $downloadUrl -OutFile $zipPath -ErrorAction Stop
-
-    # Expand-Archive's default error action is Continue on PS 5.1 — make it
-    # fatal so a bad download surfaces here, not as "SKILL.md not found".
-    Expand-Archive -Path $zipPath -DestinationPath $extractRoot -Force -ErrorAction Stop
-    Remove-Item -Path $zipPath -Force
-
-    # Locate SKILL.md. Release-asset zips may be flat (SKILL.md at the root);
-    # GitHub source archives nest contents under one top-level dir like
-    # `Repo-Tag/`. Support either.
-    if (Test-Path -LiteralPath (Join-Path $extractRoot 'SKILL.md') -PathType Leaf) {
-        $SRC_DIR = $extractRoot
-    }
-    else {
-        $found = Get-ChildItem -LiteralPath $extractRoot -Directory -ErrorAction SilentlyContinue |
-            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'SKILL.md') -PathType Leaf } |
-            Select-Object -First 1
-        if (-not $found) {
-            $entries = (
-                Get-ChildItem -LiteralPath $extractRoot -Force -ErrorAction SilentlyContinue |
-                    Select-Object -First 15 |
-                    ForEach-Object { $_.Name }
-            ) -join ', '
-            throw "Error: downloaded archive did not contain SKILL.md.`n  Source URL: $downloadUrl`n  Extract dir: $extractRoot`n  Top-level entries: $entries"
-        }
-        $SRC_DIR = $found.FullName
-    }
-    Write-Host "Using downloaded package source: $SRC_DIR"
+if ($SKILL_NAME -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$' -or $SKILL_NAME.EndsWith('.')) {
+    throw 'Error: --skill-name must be one portable directory component'
 }
-elseif (-not [string]::IsNullOrWhiteSpace($REPO_PATH)) {
-    $SRC_DIR = Resolve-Dir -Dir $REPO_PATH
-    Write-Host "Using repo path source: $SRC_DIR"
-}
-elseif ($SOURCE_MODE -eq 'local') {
-    $SRC_DIR = $SCRIPT_DIR
-    Write-Host "Using local source: $SRC_DIR"
-}
-elseif ($SOURCE_MODE -eq 'remote') {
-    $SHOULD_CLONE = $true
-}
-elseif (Test-Path -LiteralPath (Join-Path $SCRIPT_DIR 'SKILL.md') -PathType Leaf) {
-    $SRC_DIR = $SCRIPT_DIR
-    Write-Host "Using local source: $SRC_DIR"
-}
-else {
-    $SHOULD_CLONE = $true
-}
+Invoke-PackageHelper -Arguments @('name', $SKILL_NAME)
+if ($GITHUB_REF -eq '-' -or ($EXPECTED_SHA256 -and $EXPECTED_SHA256 -notmatch '^[0-9a-fA-F]{64}$')) { throw 'Error: invalid release ref or checksum' }
+if ($EXPECTED_SHA256 -and -not $ONLINE_MODE) { throw 'Error: --sha256 applies only to --online' }
 
 try {
+    if ($ONLINE_MODE) {
+        if ($REPO_PATH -or $SOURCE_MODE -ne 'auto') { throw 'Error: --online cannot be combined with another source mode' }
+        $TEMP_DIR = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $TEMP_DIR | Out-Null
+        # PS 5.1 can drop empty native arguments; use a sentinel and normalize it in the helper.
+        $refArg = if ($GITHUB_REF) { $GITHUB_REF } else { '-' }
+        $shaArg = if ($EXPECTED_SHA256) { $EXPECTED_SHA256 } else { '-' }
+        $SRC_DIR = Invoke-PackageHelper -Arguments @('online', $GITHUB_REPO, $refArg, 'zip', $shaArg, (Join-Path $TEMP_DIR 'extracted'))
+        Write-Host "Using verified release source: $SRC_DIR"
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($REPO_PATH)) {
+        $SRC_DIR = Resolve-Dir -Dir $REPO_PATH
+        Write-Host "Using repo path source: $SRC_DIR"
+    }
+    elseif ($SOURCE_MODE -eq 'remote') { $SHOULD_CLONE = $true }
+    elseif ($SOURCE_MODE -eq 'local' -or (Test-Path -LiteralPath (Join-Path $SCRIPT_DIR 'SKILL.md') -PathType Leaf)) {
+        $SRC_DIR = $SCRIPT_DIR
+        Write-Host "Using local source: $SRC_DIR"
+    }
+    else { throw 'Error: local checkout not found; pass --online for a verified release or --repo-path for a reviewed checkout.' }
+
     if ($SHOULD_CLONE) {
-        # Resolve git to its real executable (not a PS alias, not a profile
-        # function) so the call operator below is guaranteed to invoke the
-        # real git binary / .cmd shim.
-        $gitCmd = Get-Command -Name 'git' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if (-not $gitCmd) {
-            throw "Error: git executable not found on PATH. Install Git for Windows (https://git-scm.com/download/win) or pass --online to download a release archive instead."
+        if ($GITHUB_REF -notmatch '^[0-9a-fA-F]{40}$' -or $REPO_URL -notmatch '^https://') {
+            throw 'Error: --source remote requires an HTTPS repo URL and --ref with a reviewed full 40-character commit SHA.'
         }
+        $gitCmd = Get-Command -Name 'git' -CommandType Application -ErrorAction Stop | Select-Object -First 1
         $gitExe = $gitCmd.Source
-
-        $TEMP_DIR = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString('N'))
-        New-Item -ItemType Directory -Path $TEMP_DIR -Force | Out-Null
-        $cloneDir = Join-Path $TEMP_DIR 'repo'
-        Write-Host "Cloning source repo: $REPO_URL"
-        Write-Host "  using git:   $gitExe"
-        Write-Host "  destination: $cloneDir"
-
-        # Direct invocation — git's stdout/stderr stream through to the user.
-        # No wrapper function (would otherwise capture stdout into a variable
-        # and leave the user wondering whether git actually ran).
-        & $gitExe clone --depth 1 $REPO_URL $cloneDir
-        $cloneExit = $LASTEXITCODE
-
-        if ($cloneExit -ne 0) {
-            throw "Error: git clone exited with code $cloneExit.`nTip: pass --online to download a release archive instead of cloning."
-        }
-        if (-not (Test-Path -LiteralPath $cloneDir -PathType Container)) {
-            throw "Error: git clone reported success but did not create the destination directory: $cloneDir"
-        }
-        $SRC_DIR = $cloneDir
-        Write-Host "Using remote source: $SRC_DIR"
+        $TEMP_DIR = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $TEMP_DIR | Out-Null
+        $SRC_DIR = Join-Path $TEMP_DIR 'repo'
+        & $gitExe init -q $SRC_DIR
+        if ($LASTEXITCODE -ne 0) { throw 'Error: git initialization failed' }
+        & $gitExe -C $SRC_DIR -c protocol.allow=never -c protocol.https.allow=always fetch --no-tags --depth 1 --no-recurse-submodules -- $REPO_URL $GITHUB_REF
+        if ($LASTEXITCODE -ne 0) { throw 'Error: pinned Git fetch failed' }
+        $actual = & $gitExe -C $SRC_DIR rev-parse FETCH_HEAD
+        if ($LASTEXITCODE -ne 0 -or $actual -ne $GITHUB_REF) { throw 'Error: fetched commit identity mismatch' }
+        & $gitExe -C $SRC_DIR -c core.hooksPath=NUL checkout --detach FETCH_HEAD
+        if ($LASTEXITCODE -ne 0) { throw 'Error: checkout failed' }
+        Write-Host "Using pinned remote source: $SRC_DIR"
     }
 
+    Invoke-PackageHelper -Arguments @('local', $SRC_DIR)
     if (-not (Test-Path -LiteralPath (Join-Path $SRC_DIR 'SKILL.md') -PathType Leaf)) {
         $listing = ''
         if (Test-Path -LiteralPath $SRC_DIR -PathType Container) {
@@ -793,15 +1068,15 @@ try {
             }
         }
         if (-not $depsInstalled) {
-            & $PY.Command @($PY.PrefixArgs) -m pip install --user requests beautifulsoup4
+            & $PY.Command @($PY.PrefixArgs) -m pip install --user requests beautifulsoup4 lxml
             if ($LASTEXITCODE -eq 0) {
-                Write-Host '  Installed requests + beautifulsoup4'
+                Write-Host '  Installed requests + beautifulsoup4 + lxml'
                 $depsInstalled = $true
             }
         }
         if (-not $depsInstalled) {
             $pyCli = ($PY.Command + ' ' + ($PY.PrefixArgs -join ' ')).Trim()
-            Write-Warning "  Could not auto-install Python dependencies. Install manually:`n    $pyCli -m pip install --user requests beautifulsoup4"
+            Write-Warning "  Could not auto-install Python dependencies. Install manually:`n    $pyCli -m pip install --user requests beautifulsoup4 lxml"
         }
 
         if ($INSTALL_PLAYWRIGHT) {
