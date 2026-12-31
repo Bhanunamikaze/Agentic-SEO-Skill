@@ -139,8 +139,19 @@ def test_release_asset_identity_and_redirect_allowlist():
 ])
 def test_zip_rejects_unsafe_members_before_creating_destination(tmp_path, bad):
     dest = tmp_path / "dest"
+    # ZipInfo normalizes platform path separators on Windows while writing.
+    # Construct the malformed central/local member name literally instead.
+    if chr(92) in bad:
+        clean = bad.replace(chr(92), "/")
+        archive = zip_bytes({**FILES, clean: b"bad"})
+        assert archive.count(clean.encode()) == 2
+        archive = archive.replace(clean.encode(), bad.encode())
+        with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+            assert bad in [item.orig_filename for item in zf.infolist()]
+    else:
+        archive = zip_bytes({**FILES, bad: b"bad"})
     with pytest.raises(ValueError):
-        payload.safe_extract(zip_bytes({**FILES, bad: b"bad"}), "zip", dest)
+        payload.safe_extract(archive, "zip", dest)
     assert not dest.exists()
     assert not (tmp_path / "outside").exists()
 
